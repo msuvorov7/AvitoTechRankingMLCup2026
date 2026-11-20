@@ -1,0 +1,38 @@
+version: '3.8'
+
+services:
+  workspace:
+    platform: linux/arm64
+    build: 
+      context: .
+      dockerfile: Dockerfile
+    container_name: ranking_workspace
+    ports:
+      - "8889:8888" # Jupyter
+    volumes:
+      - .:/app        # Прокидываем код
+      - ./data:/app/data # Прокидываем данные
+      - ./pip.conf:/etc/pip.conf:ro # Настройки для pip
+    command: >
+      bash -c "jupyter lab
+      --ip=0.0.0.0
+      --port=8888
+      --no-browser
+      --allow-root
+      --ServerApp.login_disabled=True
+      --IdentityProvider.token=''
+      --IdentityProvider.password=''
+      --ServerApp.allow_remote_access=True"
+
+  tensorboard:
+    image: python:3.12-slim
+    platform: linux/arm64
+    container_name: ranking_tensorboard
+    ports:
+      - "6006:6006"
+    volumes:
+      - ./logs:/logs
+      - ./pip.conf:/etc/pip.conf:ro # Настройки для pip
+    command: >
+      bash -c "pip install --no-cache-dir tensorboard &&
+      tensorboard --logdir=/logs --host=0.0.0.0 --port=6006"
