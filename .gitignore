@@ -7,3 +7,5 @@ checkpoints/*
 logs/*
 .DS_Store
 *.ipynb
+**__pycache__**
+*.parquet
