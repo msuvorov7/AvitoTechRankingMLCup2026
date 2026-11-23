@@ -2,7 +2,6 @@ import torch
 import torch.nn as nn
 
 from torch.nn import functional as F
-from torch.optim.lr_scheduler import OneCycleLR
 
 import pytorch_lightning as pl_lightning
 from pytorch_lightning.utilities import grad_norm
@@ -104,10 +103,16 @@ class RankingLightningModule(pl_lightning.LightningModule):
             weight_decay=self.weight_decay,
         )
         
-        # Добавляем OneCycleLR: он плавно поднимет LR с нуля до learning_rate, а потом опустит
-        # Идеально для моделей с эмбеддингами.
-        # ВАЖНО: total_steps нужно будет передать (или посчитать), если используешь OneCycleLR.
-        # Для бейзлайна можно использовать более простой CosineAnnealingLR или вообще пока без него, 
-        # но если увидишь спайки лосса на старте — обязательно включай шедулер!
+        warmup_steps = 1500
         
-        return optimizer
+        # Лямбда-функция для Inverse Square Root расписания
+        def lr_lambda(current_step: int):
+            if current_step < warmup_steps:
+                # Линейный прогрев
+                return float(current_step) / float(max(1, warmup_steps))
+            # Бесконечное затухание (1 / sqrt(step))
+            return (warmup_steps ** 0.5) / (current_step ** 0.5)
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+        return [optimizer], [{'scheduler': scheduler, 'interval': 'step', 'frequency': 1}]
