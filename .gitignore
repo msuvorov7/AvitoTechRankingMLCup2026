@@ -1,3 +1,8 @@
 pip.conf
 .ipynb_checkpoints
 data/*
+baseline/*
+lightning_logs/*
+checkpoints/*
+logs/*
+.DS_Store
