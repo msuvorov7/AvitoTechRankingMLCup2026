@@ -56,15 +56,15 @@ def main():
     lightning_model = RankingLightningModule.load_from_checkpoint(
         args.checkpoint,
         model=baseline_model,
-        map_location="mps" if torch.backends.mps.is_available() else "cpu"
+        map_location="cuda"
     )
     lightning_model.eval()
 
     # Настраиваем Trainer только для predict
     trainer = plt.Trainer(
-        accelerator="mps" if torch.backends.mps.is_available() else "cpu",
+        accelerator="cuda",
         devices=1,
-        precision="16-mixed", # Оставляем как на трейне для скорости
+        precision="bf16-mixed", # Оставляем как на трейне для скорости
         logger=False,
         enable_progress_bar=True,
     )
