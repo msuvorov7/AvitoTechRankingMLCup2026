@@ -25,8 +25,8 @@ class RankingLightningModule(pl_lightning.LightningModule):
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
 
-        self.loss_fn = FeedAveragedBCELoss(pos_weight=pos_weight)
-        # self.loss_fn = FlattenedBCELoss()
+        # self.loss_fn = FeedAveragedBCELoss(pos_weight=pos_weight)
+        self.loss_fn = FlattenedBCELoss()
         
         # Предполагаем, что FeedNDCGMetric - это класс, унаследованный от torchmetrics.Metric
         # Инициализируем три метрики для валидации
