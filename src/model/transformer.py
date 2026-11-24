@@ -17,8 +17,8 @@ class RankingTransformerModel(nn.Module):
         self,
         category_vocab_size: int = 55, # 0..53 + 54 для padding
         category_dim: int = 8,
-        width: int = 64,
-        layers: int = 2,
+        width: int = 256,
+        layers: int = 4,
         dropout: float = 0.1,
     ):
         super().__init__()
@@ -58,16 +58,16 @@ class RankingTransformerModel(nn.Module):
         
         # Трансформер
         layer = nn.TransformerEncoderLayer(
-            d_model=width, 
-            nhead=4, 
-            dim_feedforward=2 * width, 
-            dropout=dropout, 
-            batch_first=True, 
+            d_model=width,
+            nhead=8,
+            dim_feedforward=2 * width,
+            dropout=dropout,
+            batch_first=True,
             norm_first=True
         )
         self.encoder = nn.TransformerEncoder(
-            layer, 
-            num_layers=layers, 
+            layer,
+            num_layers=layers,
             enable_nested_tensor=False # Отключаем, чтобы не было warning'ов
         )
         
@@ -153,10 +153,10 @@ class RankingTransformerModel(nn.Module):
     """
     def __init__(
         self,
-        category_vocab_size: int = 55, 
+        category_vocab_size: int = 55,
         category_dim: int = 8,
-        width: int = 64,
-        layers: int = 2,
+        width: int = 256,
+        layers: int = 4,
         dropout: float = 0.1,
     ):
         super().__init__()
@@ -185,25 +185,25 @@ class RankingTransformerModel(nn.Module):
         # --- ATTENTION БЛОКИ ---
         # 1. Cross-Attention: Кандидаты смотрят на Историю
         self.cross_attn = nn.MultiheadAttention(
-            embed_dim=width, 
-            num_heads=4, 
-            dropout=dropout, 
+            embed_dim=width,
+            num_heads=8,
+            dropout=dropout,
             batch_first=True
         )
         self.cross_norm = nn.LayerNorm(width)
         
         # 2. Self-Attention Encoder: Внутрилентовый контекст
         encoder_layer = nn.TransformerEncoderLayer(
-            d_model=width, 
-            nhead=4, 
-            dim_feedforward=2 * width, 
-            dropout=dropout, 
-            batch_first=True, 
+            d_model=width,
+            nhead=8,
+            dim_feedforward=2 * width,
+            dropout=dropout,
+            batch_first=True,
             norm_first=True
         )
         self.encoder = nn.TransformerEncoder(
-            encoder_layer, 
-            num_layers=layers, 
+            encoder_layer,
+            num_layers=layers,
             enable_nested_tensor=False
         )
         
