@@ -141,7 +141,7 @@ class RankingTransformerModel(nn.Module):
         return scores
 
 
-class RankingTransformerModel(nn.Module):
+class ListwiseTransformerModel(nn.Module):
     """
     Listwise Reranker с Cross-Attention историей (DIN-style).
     

@@ -11,7 +11,7 @@ import pytorch_lightning as plt
 from src.features.data_module import RankingDataModule
 from src.model.lightning_module import RankingLightningModule
 from src.model.baseline import RankingBaselineConfig, RankingBaselineModel
-from src.model.transformer import RankingTransformerModel, RankingTransformerModel
+from src.model.transformer import RankingTransformerModel, ListwiseTransformerModel
 
 
 logging.basicConfig(
@@ -116,7 +116,7 @@ if __name__ == '__main__':
 
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()
-    baseline_model = RankingTransformerModel()
+    baseline_model = ListwiseTransformerModel()
 
     lightning_model = RankingLightningModule(
         model=baseline_model,
