@@ -10,7 +10,7 @@ import torch
 
 from src.features.data_module import RankingDataModule
 from src.model.lightning_module import RankingLightningModule
-from src.model.transformer import RankingTransformerModel
+from src.model.transformer import ListwiseTransformerModel
 
 
 logging.basicConfig(
@@ -50,7 +50,7 @@ def main():
 
     logger.info(f"Загрузка модели из {args.checkpoint}...")
     # Инициализируем архитектуру (должна совпадать с той, что была при обучении)
-    baseline_model = RankingTransformerModel()
+    baseline_model = ListwiseTransformerModel()
     
     # Загружаем веса из чекпоинта
     lightning_model = RankingLightningModule.load_from_checkpoint(
