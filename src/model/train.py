@@ -5,12 +5,13 @@ import sys
 
 from pathlib import Path
 
+import torch
 import pytorch_lightning as plt
 
 from src.features.data_module import RankingDataModule
 from src.model.lightning_module import RankingLightningModule
 from src.model.baseline import RankingBaselineConfig, RankingBaselineModel
-from src.model.transformer import RankingTransformerModel, RankingTransformerModel
+from src.model.transformer import RankingTransformerModel, ListwiseTransformerModel
 
 
 logging.basicConfig(
@@ -20,6 +21,8 @@ logging.basicConfig(
         logging.StreamHandler(sys.stdout)
     ]
 )
+
+torch.set_float32_matmul_precision('medium')
 
 
 class SetDatasetEpochCallback(plt.Callback):
@@ -72,9 +75,9 @@ if __name__ == '__main__':
 
     trainer = plt.Trainer(
         max_epochs=args.epochs,
-        accelerator="mps",
+        accelerator="cuda",
         devices=1,
-        precision="16-mixed",
+        precision="bf16-mixed",
         accumulate_grad_batches=args.acc_batch,
         logger=tensorboard_logger,
         callbacks=[
@@ -92,7 +95,7 @@ if __name__ == '__main__':
     data_module = RankingDataModule(
         competition_path="data/competition",
         batch_size=args.batch_size,
-        num_workers=0,
+        num_workers=8,
         read_batch_size=256,
         shuffle_buffer_size=512,
         max_history_len=256,
@@ -113,11 +116,11 @@ if __name__ == '__main__':
 
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()
-    baseline_model = RankingTransformerModel()
+    baseline_model = ListwiseTransformerModel()
 
     lightning_model = RankingLightningModule(
         model=baseline_model,
-        learning_rate=1e-2,
+        learning_rate=5e-3,
         weight_decay=1e-3,
         pos_weight=10,
     )
