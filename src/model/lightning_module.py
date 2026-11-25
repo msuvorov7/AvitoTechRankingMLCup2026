@@ -25,9 +25,9 @@ class RankingLightningModule(pl_lightning.LightningModule):
 
         # Башня смещения (bias tower). 301 позиция (0..300) + 1 для паддинга (-1)
         # padding_idx=0 соответствует исходному pos=-1 (после сдвига на +1)
-        self.bias_tower = nn.Embedding(302, 1, padding_idx=0)
+        # self.bias_tower = nn.Embedding(302, 1, padding_idx=0)
         # Инициализируем нулями, чтобы в начале она не мешала
-        nn.init.zeros_(self.bias_tower.weight)
+        # nn.init.zeros_(self.bias_tower.weight)
 
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
@@ -56,18 +56,18 @@ class RankingLightningModule(pl_lightning.LightningModule):
 
         # DEBIASING
         # pos имеет значения от -1 до 300. Сдвигаем на +1 -> от 0 до 301.
-        pos = batch["metadata"]["pos"] + 1 
-        bias_scores = self.bias_tower(pos).squeeze(-1) # [B, M]
+        # pos = batch["metadata"]["pos"] + 1 
+        # bias_scores = self.bias_tower(pos).squeeze(-1) # [B, M]
         
         # Складываем чистую релевантность и влияние позиции
-        logits = scores + bias_scores
+        # logits = scores + bias_scores
 
         target, candidate_mask = self._get_batch_target(batch)
 
-        # loss = self.loss_fn(scores, target, candidate_mask)
+        loss = self.loss_fn(scores, target, candidate_mask)
         # Лосс считаем по СУММЕ, чтобы градиенты обновили обе башни
         # А вот метрики считаем ТОЛЬКО по чистым scores (как будет на тесте)
-        loss = self.loss_fn(logits, target, candidate_mask)
+        # loss = self.loss_fn(logits, target, candidate_mask)
 
         # Логируем Loss
         self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True, batch_size=features["candidate_mask"].shape[0])
