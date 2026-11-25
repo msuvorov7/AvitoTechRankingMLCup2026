@@ -7,13 +7,6 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend
 
 
-def apply_mask(x: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-    """x: (B, T, D). Безопасное in-place зануление через masked_fill"""
-    max_len = x.size(1)
-    mask = torch.arange(max_len, device=x.device).unsqueeze(0) < lengths.unsqueeze(1)
-    return x.masked_fill(~mask.unsqueeze(-1), 0.0)
-
-
 class PositionalEncoder(nn.Module):
     INF_VAL: float = 10000.0
 
@@ -110,7 +103,7 @@ class RelPositionMultiHeadAttention(nn.Module):
 
         with torch.nn.attention.sdpa_kernel([SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION]):
             out = torch.nn.functional.scaled_dot_product_attention(
-                q_with_bias_u, k, v, attn_mask=matrix_bd, dropout_p=0
+                q_with_bias_u, k, v, attn_mask=matrix_bd, dropout_p=0.1
             )
             
         out = out.transpose(1, 2).reshape(batch_size, -1, self.h * self.d_k)
@@ -155,7 +148,7 @@ class RelPosTransformerLayer(nn.Module):
         residual = inputs
         x = self.norm_attn(inputs)
         x = self.attn(x, x, x, pos_emb, padding_mask)
-        x = residual + self.dropout_attn(x)
+        x = residual + self.dropout(x)
 
         residual = x
         x = self.norm_ffn(x)
