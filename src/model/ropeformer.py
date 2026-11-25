@@ -157,8 +157,19 @@ class RelPosTransformerLayer(nn.Module):
 
         # Безопасное маскирование паддинга (защита от утечки bias из FFN)
         if padding_mask is not None:
-            # padding_mask имеет форму [B, T]. Расширяем до [B, T, 1]
-            x = x.masked_fill(padding_mask.unsqueeze(-1), 0.0)
+            mask = padding_mask.unsqueeze(1).unsqueeze(1) # (B, 1, 1, T)
+            
+            # ЗАЩИТА ОТ NAN: Проверяем, есть ли полностью пустые строки
+            # mask: True - это паддинг. Если all(True), значит история пустая.
+            is_all_pad = mask.all(dim=-1, keepdim=True) # [B, 1, 1, 1]
+            
+            # Снимаем маску с первого элемента (индекс 0) для пустых историй,
+            # чтобы Softmax выдал 1.0 на первом элементе, а не NaN на всех.
+            # На результат это не повлияет, так как Value первого элемента тоже обнулено.
+            safe_mask = mask.clone()
+            safe_mask[:, :, :, 0] = safe_mask[:, :, :, 0] & (~is_all_pad.squeeze(-1))
+            
+            x = x.masked_fill(safe_mask, float('-inf'))
 
         return x
 
