@@ -12,6 +12,7 @@ from src.features.data_module import RankingDataModule
 from src.model.lightning_module import RankingLightningModule
 from src.model.baseline import RankingBaselineConfig, RankingBaselineModel
 from src.model.transformer import RankingTransformerModel, ListwiseTransformerModel
+from src.model.ropeformer import RopeFormerModel
 
 
 logging.basicConfig(
@@ -116,7 +117,8 @@ if __name__ == '__main__':
 
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()
-    baseline_model = ListwiseTransformerModel()
+    # baseline_model = ListwiseTransformerModel()
+    baseline_model = RopeFormerModel()
 
     lightning_model = RankingLightningModule(
         model=baseline_model,
