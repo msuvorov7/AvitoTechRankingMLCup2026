@@ -222,22 +222,6 @@ class ListwiseTransformerModel(nn.Module):
             features["candidate_embedding_nonzero"]
         ], dim=-1).to(dtype=torch.float32)
 
-        # num_feat = features["candidate_numeric"]
-        # valid_mask = features["candidate_mask"].unsqueeze(-1).to(num_feat.dtype) # [B, M, 1]
-        
-        # # Считаем среднее по ленте (только для валидных)
-        # valid_count = valid_mask.sum(dim=1, keepdim=True).clamp(min=1.0)
-        # mean_num = (num_feat * valid_mask).sum(dim=1, keepdim=True) / valid_count
-        
-        # # Считаем стандартное отклонение
-        # var_num = (((num_feat - mean_num) * valid_mask) ** 2).sum(dim=1, keepdim=True) / valid_count
-        # std_num = torch.sqrt(var_num + 1e-5)
-        
-        # # Нормализуем
-        # norm_numeric = (num_feat - mean_num) / std_num
-        # # Зануляем паддинг
-        # norm_numeric = norm_numeric.masked_fill(~features["candidate_mask"].unsqueeze(-1), 0.0)
-
         candidate_features = torch.cat([
             features["candidate_numeric"],
             features["candidate_embedding"],
