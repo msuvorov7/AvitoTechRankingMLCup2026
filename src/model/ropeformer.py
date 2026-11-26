@@ -120,17 +120,33 @@ class RoPETformerLayer(nn.Module):
         self.ffn = PointWiseFeedForward(encoder_dim, encoder_dim * 2, dropout)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, inputs: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
-        # pre-norm attention
+    def forward(
+        self,
+        inputs: torch.Tensor,
+        padding_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        # Pre-norm attention
         x = self.norm_attn(inputs)
-        x = self.attn(x, padding_mask=padding_mask)   # RoPE внутри
+        x = self.attn(
+            x,
+            padding_mask=padding_mask,
+        )
         x = inputs + self.dropout(x)
 
-        # pre-norm FFN
+        # Pre-norm FFN
         residual = x
         x = self.norm_ffn(x)
         x = self.ffn(x)
-        return residual + x
+        x = residual + x
+
+        # Padding не должен участвовать в следующих слоях
+        if padding_mask is not None:
+            x = x.masked_fill(
+                padding_mask.unsqueeze(-1),
+                0.0,
+            )
+
+        return x
 
 
 class RopeFormerModel(nn.Module):
@@ -254,18 +270,34 @@ class RopeFormerModel(nn.Module):
         # ==========================================
         # 2. ЭНКОДЕР ИСТОРИИ
         # ==========================================
-        hist_pad_mask = ~features["history_mask"]  # True = паддинг
+        history_mask = features["history_mask"]
 
-        # [ГЛОБАЛЬНЫЙ ФИКС NaN]: Защита от полностью пустых историй
-        # Если у юзера нет истории (вся маска True), Attention выдаст NaN при Softmax(-inf).
-        # Мы принудительно снимаем маску с первого токена (индекс 0) для таких юзеров.
-        # Так как сам токен в датасете забит нулями, он не внесет шума, но спасет математику.
-        is_all_pad = hist_pad_mask.all(dim=1, keepdim=True) # [B, 1]
-        hist_pad_mask = hist_pad_mask.clone()
-        hist_pad_mask[:, 0] = hist_pad_mask[:, 0] & ~is_all_pad.squeeze(1)
+        # True там, где история полностью отсутствует.
+        empty_history = ~history_mask.any(dim=1)
+
+        # Для пустой истории разрешаем один технический key/value-слот,
+        # иначе softmax от всех -inf даст NaN.
+        safe_hist_pad_mask = (~history_mask).clone()
+        safe_hist_pad_mask[empty_history, 0] = False
+
+        # Полностью пустую историю обнуляем.
+        hist_tokens = hist_tokens.masked_fill(
+            empty_history[:, None, None],
+            0.0,
+        )
 
         for layer in self.hist_encoder:
-            hist_tokens = layer(hist_tokens, padding_mask=hist_pad_mask)
+            hist_tokens = layer(
+                hist_tokens,
+                padding_mask=safe_hist_pad_mask,
+            )
+
+        # Даже если технический слот прошёл через Linear/FFN,
+        # пустая история не должна создавать контекст.
+        hist_tokens = hist_tokens.masked_fill(
+            empty_history[:, None, None],
+            0.0,
+        )
 
         # ==========================================
         # 3. CROSS-ATTENTION (Кандидаты -> Умная История)
@@ -274,8 +306,12 @@ class RopeFormerModel(nn.Module):
             query=cand_tokens,
             key=hist_tokens,
             value=hist_tokens,
-            key_padding_mask=hist_pad_mask, # Игнорируем паддинг истории
+            key_padding_mask=safe_hist_pad_mask, # Игнорируем паддинг истории
             need_weights=False
+        )
+        hist_context = hist_context.masked_fill(
+            empty_history[:, None, None],
+            0.0,
         )
         # Residual + Norm
         enriched_candidates = self.cross_norm(cand_tokens + self.cross_dropout(hist_context))
