@@ -7,115 +7,95 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend
 
 
-class PositionalEncoder(nn.Module):
-    INF_VAL: float = 10000.0
-
-    def __init__(
-        self,
-        d_model: int,
-        max_len: int = 5000,
-        xscale: float = None,
-        dropout: float = 0.1,
-    ):
+class RoPE(nn.Module):
+    def __init__(self, head_dim: int, max_len: int = 512, base: float = 10000.0):
         super().__init__()
+        self.head_dim = head_dim
+        
+        # 1. Считаем частоты (выполняется 1 раз)
+        inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2).float() / head_dim))
+        
+        # 2. Считаем углы для позиций до max_len
+        positions = torch.arange(max_len).float()
+        freqs = torch.einsum("i,j->ij", positions, inv_freq) # [max_len, head_dim // 2]
+        
+        # 3. Дублируем частоты для двух половин вектора: [f1, f2, f1, f2]
+        emb = torch.cat((freqs, freqs), dim=-1) # [max_len, head_dim]
+        
+        # 4. Предвычисляем sin и cos и сохраняем как буферы (для ONNX и скорости)
+        # Форма: [1, 1, max_len, head_dim], чтобы легко умножать на [Batch, Heads, Seq, Dim]
+        self.register_buffer("cos_cached", emb.cos().unsqueeze(0).unsqueeze(0), persistent=False)
+        self.register_buffer("sin_cached", emb.sin().unsqueeze(0).unsqueeze(0), persistent=False)
+
+    def _rotate_half(self, x: torch.Tensor) -> torch.Tensor:
+        # Разбиваем вектор на 2 половины по последнему измерению
+        x1, x2 = x.chunk(2, dim=-1)
+        # Меняем местами и добавляем минус: [-x2, x1]
+        return torch.cat((-x2, x1), dim=-1)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # q и k имеют форму [Batch, Heads, SeqLen, HeadDim]
+        seq_len = q.size(2)
+        
+        # Берем срезы предвычисленных sin и cos нужной длины
+        cos = self.cos_cached[:, :, :seq_len, :]
+        sin = self.sin_cached[:, :, :seq_len, :]
+        
+        # Применяем вращение
+        q_embed = (q * cos) + (self._rotate_half(q) * sin)
+        k_embed = (k * cos) + (self._rotate_half(k) * sin)
+        
+        return q_embed, k_embed
+
+
+class RoPEMultiHeadAttention(nn.Module):
+    def __init__(self, num_heads: int, d_model: int, max_len: int, dropout: float = 0.1):
+        super().__init__()
+        assert d_model % num_heads == 0
+        
+        self.num_heads = num_heads
         self.d_model = d_model
-        self.max_len = max_len
-        self.xscale = xscale
-        self.dropout = nn.Dropout(p=dropout)
+        self.head_dim = d_model // num_heads
+        self.scale = math.sqrt(self.head_dim)
+        
+        self.dropout = nn.Dropout(dropout)
+        
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model)
+        
+        # Инициализируем наш RoPE
+        self.rope = RoPE(head_dim=self.head_dim, max_len=max_len)
 
-        # (1, 2*max_len - 1, D); строка r <-> относительное смещение (max_len - 1 - r)
-        pe = self._generate_pe()
-        self.register_buffer('pe', pe, persistent=False)
+    def forward(self, x: torch.Tensor, padding_mask: torch.Tensor = None) -> torch.Tensor:
+        batch_size, seq_len, _ = x.shape
 
-    def _generate_pe(self):
-        # Позиции от (max_len - 1) до -(max_len - 1), по убыванию
-        positions = torch.arange(self.max_len - 1, -self.max_len, -1, dtype=torch.float32).unsqueeze(1)
-        div_term = torch.exp(
-            torch.arange(0, self.d_model, 2, dtype=torch.float32)
-            * -(math.log(self.INF_VAL) / self.d_model)
-        )
-        pe = torch.zeros(positions.size(0), self.d_model)
-        pe[:, 0::2] = torch.sin(positions * div_term)
-        pe[:, 1::2] = torch.cos(positions * div_term)
-        return pe.unsqueeze(0)
+        # Получаем Q, K, V
+        qkv = self.qkv(x)
+        q, k, v = qkv.chunk(3, dim=-1)
+        
+        # Форма: [Batch, Heads, SeqLen, HeadDim]
+        q = q.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
 
-    def forward(self, inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.xscale:
-            inputs = inputs * self.xscale
+        # === ПРИМЕНЯЕМ RoPE К Q И K ===
+        q, k = self.rope(q, k)
 
-        input_len = inputs.size(1)
-        center = self.max_len - 1
-        # Центрируем окно: смещения от -(T-1) до +(T-1)
-        pos_emb = self.pe[:, center - (input_len - 1) : center + input_len, :]  # (1, 2T-1, D)
-        return self.dropout(inputs), pos_emb
+        # Вычисляем Attention Scores
+        scores = torch.matmul(q, k.transpose(-2, -1)) / self.scale
 
-
-class RelPositionMultiHeadAttention(nn.Module):
-    def __init__(self, n_head: int, n_feat: int):
-        super().__init__()
-        self.d_k = n_feat // n_head
-        self.h = n_head
-        self.linear_q = nn.Linear(n_feat, n_feat, bias=True)
-        self.linear_k = nn.Linear(n_feat, n_feat, bias=True)
-        self.linear_v = nn.Linear(n_feat, n_feat, bias=True)
-        self.linear_out = nn.Linear(n_feat, n_feat, bias=True)
-        self.linear_pos = nn.Linear(n_feat, n_feat, bias=False)
-        self.pos_bias_u = nn.Parameter(torch.zeros(self.h, self.d_k))
-        self.pos_bias_v = nn.Parameter(torch.zeros(self.h, self.d_k))
-
-    def forward_qkv(self, query, key, value):
-        batch_size = query.size(0)
-        q = self.linear_q(query).view(batch_size, -1, self.h, self.d_k).transpose(1, 2)
-        k = self.linear_k(key).view(batch_size, -1, self.h, self.d_k).transpose(1, 2)
-        v = self.linear_v(value).view(batch_size, -1, self.h, self.d_k).transpose(1, 2)
-        return q, k, v
-
-    def rel_shift(self, x: torch.Tensor) -> torch.Tensor:
-        """Сдвиг через gather с паддингом до 2t-1 (иначе idx выйдет за границы)."""
-        b, h, t, _ = x.shape
-        pad = x.new_zeros(b, h, t, t - 1)
-        x_padded = torch.cat([x, pad], dim=-1)  # (b, h, t, 2t-1)
-        i = torch.arange(t, device=x.device)
-        idx = i.unsqueeze(1) - i.unsqueeze(0) + t - 1  # (t, t), значения 0..2t-2
-        idx = idx.view(1, 1, t, t).expand(b, h, t, t)
-        return x_padded.gather(-1, idx)
-
-    def forward(self, query, key, value, pos_emb, padding_mask):
-        batch_size = query.size(0)
-
-        q, k, v = self.forward_qkv(query, key, value)
-        p = self.linear_pos(pos_emb).view(1, -1, self.h, self.d_k).transpose(1, 2)
-
-        q_with_bias_u = q + self.pos_bias_u.unsqueeze(0).unsqueeze(2)
-        q_with_bias_v = q + self.pos_bias_v.unsqueeze(0).unsqueeze(2)
-
-        matrix_bd = torch.matmul(q_with_bias_v, p.transpose(-2, -1))
-        matrix_bd = self.rel_shift(matrix_bd)
-        matrix_bd = matrix_bd * (1 / math.sqrt(self.d_k))
-
+        # Применяем Padding Mask
         if padding_mask is not None:
-            # padding_mask: (B, T), True = паддинг
-            key_mask = padding_mask
-            # --- ЗАЩИТА ОТ ПУСТОЙ ИСТОРИИ ---
-            # Если все ключи замаскированы, softmax даст NaN.
-            # Разрешаем таким строкам смотреть на позицию 0:
-            # она паддинговая, её значение ~0 (pad_value=0 -> proj(0)... см. примечание ниже),
-            # и после attention её выход всё равно не попадёт в скоринг.
-            all_pad = key_mask.all(dim=-1)  # (B,)
-            if all_pad.any():
-                key_mask = key_mask.clone()
-                key_mask[all_pad, 0] = False
+            scores = scores.masked_fill(padding_mask[:, None, None, :], float("-inf"))
 
-            # (B, T) -> (B, 1, 1, T), broadcast на (B, H, Tq, Tk)
-            matrix_bd = matrix_bd.masked_fill(key_mask[:, None, None, :], float('-inf'))
+        attn = F.softmax(scores, dim=-1)
+        self.last_attn_weights = attn.detach()
+        attn = self.dropout(attn)
 
-        with torch.nn.attention.sdpa_kernel([SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION]):
-            out = torch.nn.functional.scaled_dot_product_attention(
-                q_with_bias_u, k, v, attn_mask=matrix_bd, dropout_p=0.1
-            )
-
-        out = out.transpose(1, 2).reshape(batch_size, -1, self.h * self.d_k)
-        return self.linear_out(out)
+        out = torch.matmul(attn, v)
+        out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
+        
+        return self.out_proj(out)
 
 
 class PointWiseFeedForward(nn.Module):
@@ -131,38 +111,26 @@ class PointWiseFeedForward(nn.Module):
         return self.layers(inputs)
 
 
-class RelPosTransformerLayer(nn.Module):
-    def __init__(
-        self,
-        encoder_dim: int,
-        num_heads: int,
-        dropout: float,
-    ):
+class RoPETformerLayer(nn.Module):
+    def __init__(self, encoder_dim: int, num_heads: int, max_len: int, dropout: float):
         super().__init__()
-        self.encoder_dim = encoder_dim
-        self.num_heads = num_heads
-        self.dropout = dropout
-
         self.norm_attn = nn.LayerNorm(encoder_dim)
-        self.attn = RelPositionMultiHeadAttention(
-            n_head=num_heads,
-            n_feat=encoder_dim,
-        )
+        self.attn = RoPEMultiHeadAttention(num_heads, encoder_dim, max_len, dropout)
         self.norm_ffn = nn.LayerNorm(encoder_dim)
         self.ffn = PointWiseFeedForward(encoder_dim, encoder_dim * 2, dropout)
-        self.dropout = nn.Dropout(dropout, inplace=True)
+        self.dropout = nn.Dropout(dropout)
 
-    def forward(self, inputs: torch.Tensor, pos_emb: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
-        residual = inputs
+    def forward(self, inputs: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
+        # pre-norm attention
         x = self.norm_attn(inputs)
-        x = self.attn(x, x, x, pos_emb, padding_mask)
-        x = residual + self.dropout(x)
+        x = self.attn(x, padding_mask=padding_mask)   # RoPE внутри
+        x = inputs + self.dropout(x)
 
+        # pre-norm FFN
         residual = x
         x = self.norm_ffn(x)
         x = self.ffn(x)
-        x = residual + x # Dropout уже внутри FFN
-        return x
+        return residual + x
 
 
 class RopeFormerModel(nn.Module):
@@ -207,7 +175,6 @@ class RopeFormerModel(nn.Module):
         )
         
         # --- 2. ЭНКОДЕР ИСТОРИИ (Relative Positions) ---
-        self.pos_encoder = PositionalEncoder(d_model=width, dropout=dropout)
         self.hist_encoder = nn.ModuleList([
             RelPosTransformerLayer(encoder_dim=width, num_heads=num_heads, dropout=dropout)
             for _ in range(hist_layers)
@@ -289,16 +256,8 @@ class RopeFormerModel(nn.Module):
         # ==========================================
         hist_pad_mask = ~features["history_mask"]  # True = паддинг
 
-        # Защита от пустой истории для ОБЕХ используемых масок:
-        # и здесь (cross_attn), и внутри hist_encoder.
-        empty_hist = features["history_mask"].sum(dim=-1) == 0  # (B,)
-        if empty_hist.any():
-            hist_pad_mask = hist_pad_mask.clone()
-            hist_pad_mask[empty_hist, 0] = False
-
-        hist_tokens, pos_emb = self.pos_encoder(hist_tokens)
         for layer in self.hist_encoder:
-            hist_tokens = layer(hist_tokens, pos_emb, padding_mask=hist_pad_mask)
+            hist_tokens = layer(hist_tokens, padding_mask=hist_pad_mask)
 
         # ==========================================
         # 3. CROSS-ATTENTION (Кандидаты -> Умная История)
