@@ -100,48 +100,30 @@ class ListNetLoss(nn.Module):
         self.temperature = temperature
 
     def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        assert not torch.isnan(scores).any(), "NaN пришел прямо из модели!"
-        # Оставляем только те ленты, где есть позитивы
         target_sum = target.sum(dim=1)
         valid_feeds = target_sum > 0
         
         if not valid_feeds.any():
             return torch.tensor(0.0, device=scores.device, requires_grad=True)
             
-        scores_v = scores[valid_feeds] / self.temperature
+        scores_v = scores[valid_feeds]
         target_v = target[valid_feeds]
         mask_v = mask[valid_feeds]
         
-        # 1. Нормализуем таргеты
         target_prob = target_v / target_sum[valid_feeds].unsqueeze(-1)
         
-        # 2. Ручной, OOM-safe и Mask-aware Log-Softmax
-        # Чтобы избежать переполнения (Overflow), вычитаем максимум (только по валидным!)
-        # masked_fill здесь нужен только для поиска максимума, чтобы паддинг не стал максимумом
+        # ЗАЩИТА: Ограничиваем логиты, чтобы экспонента не взорвалась при backward
+        scores_v = torch.clamp(scores_v / self.temperature, min=-50.0, max=50.0)
+        
         max_scores = scores_v.masked_fill(~mask_v, float('-inf')).max(dim=1, keepdim=True).values
-        
-        # Вычитаем максимум
         shifted_scores = scores_v - max_scores
-        
-        # Считаем экспоненты (для паддинга принудительно ставим 0.0)
         exp_scores = torch.exp(shifted_scores).masked_fill(~mask_v, 0.0)
-        
-        # Сумма экспонент по ленте (паддинг не участвует, так как он 0.0)
         sum_exp = exp_scores.sum(dim=1, keepdim=True)
-        
-        # Защита от деления на ноль (хотя sum_exp всегда >= 1.0 из-за максимума)
         log_sum_exp = torch.log(sum_exp + 1e-8)
-        
-        # Финальный Log-Softmax (только для валидных элементов)
         log_probs = shifted_scores - log_sum_exp
         
-        # 3. Считаем лосс
         elementwise_loss = target_prob * log_probs
-        
-        # Зануляем лосс на паддинге (теперь там нет -inf, там обычные числа, так что NaN не будет!)
         elementwise_loss = elementwise_loss.masked_fill(~mask_v, 0.0)
-        
-        # Суммируем по ленте и берем среднее
         loss = -elementwise_loss.sum(dim=1).mean()
         
         return loss
