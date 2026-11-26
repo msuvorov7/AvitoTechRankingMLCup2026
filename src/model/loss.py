@@ -91,35 +91,24 @@ class FlattenedBCELoss(nn.Module):
 
 
 class ListNetLoss(nn.Module):
+    """ListNet top-1 через F.kl_div.
+    - несколько позитивов: q = multi-hot / count
+    - ноль позитивов: лента исключается из лосса
     """
-    Listwise функция потерь. Оптимизирует весь список кандидатов целиком.
-    Идеально коррелирует с метриками ранжирования (NDCG).
-    """
-    def __init__(self, temperature: float = 2.0):
+    def __init__(self, temperature: float = 1.0):
         super().__init__()
-        self.temperature = temperature
+        self.T = temperature
 
     def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        # 1. Отбираем только ленты с позитивами
-        target_sum = target.sum(dim=1)
-        valid_feeds = target_sum > 0
-        
-        if not valid_feeds.any():
-            return torch.tensor(0.0, device=scores.device, requires_grad=True)
-            
-        scores_v = scores[valid_feeds] / self.temperature
-        target_v = target[valid_feeds]
-        mask_v = mask[valid_feeds]
-        
-        # 2. Уводим паддинг в -inf, чтобы CrossEntropy дал им 0% вероятности
-        scores_v = scores_v.masked_fill(~mask_v, float('-inf'))
-        
-        # 3. Превращаем таргеты в вероятностное распределение (сумма = 1)
-        # Это будут наши "мягкие" метки (soft labels) для CrossEntropy
-        target_prob = target_v / target_sum[valid_feeds].unsqueeze(-1)
-        
-        # 4. Считаем встроенный CrossEntropyLoss
-        # Он ожидает логиты [B, M] и мягкие таргеты [B, M]
-        loss = F.cross_entropy(scores_v, target_prob, reduction='mean')
-        
-        return loss
+        scores = scores.masked_fill(~mask, -1e4) / self.T
+        target = target.float()
+
+        valid = (target.sum(1) > 0) & (mask.sum(1) > 0)
+        if not valid.any():
+            return scores.sum() * 0.0
+
+        q = target[valid]
+        q = q / q.sum(1, keepdim=True)                     # multi-hot -> распределение
+        log_p = F.log_softmax(scores[valid], dim=1)
+
+        return F.kl_div(log_p, q, reduction="batchmean")
