@@ -95,6 +95,10 @@ class ListNetLoss(nn.Module):
     Listwise функция потерь. Оптимизирует весь список кандидатов целиком.
     Идеально коррелирует с метриками ранжирования (NDCG).
     """
+    def __init__(self, temperature: float = 1.0):
+        super().__init__()
+        self.temperature = temperature
+
     def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         # Уводим паддинг в -inf, чтобы Softmax дал им 0% вероятности
         scores = scores.masked_fill(~mask, float('-inf'))
@@ -118,7 +122,7 @@ class ListNetLoss(nn.Module):
         target_prob = target_valid / target_sum_valid
         
         # Считаем Log-Softmax от скоров модели
-        log_probs = F.log_softmax(scores_valid, dim=1)
+        log_probs = F.log_softmax(scores_valid / self.temperature, dim=1)
         
         # Считаем Cross-Entropy между идеальным распределением и предсказанным
         loss = -(target_prob * log_probs).sum(dim=1).mean()
