@@ -110,5 +110,10 @@ class ListNetLoss(nn.Module):
         q = target[valid]
         q = q / q.sum(1, keepdim=True)                     # multi-hot -> распределение
         log_p = F.log_softmax(scores[valid], dim=1)
+        q = target[valid] / target[valid].sum(1, keepdim=True)
 
-        return F.kl_div(log_p, q, reduction="batchmean")
+        # суммируем KL и делим на число ЭЛЕМЕНТОВ, а не лент —
+        # масштаб градиента становится сопоставим с BCE-mean
+        n_elem = mask[valid].sum()
+        return F.kl_div(log_p, q, reduction="sum") / n_elem
+
