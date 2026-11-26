@@ -32,10 +32,18 @@ class RankingTransformerModel(nn.Module):
         
         # Размерность фичей кандидата:
         # numeric (5) + item_emb (128) + flags (2) + category (8) = 143
-        self.candidate_proj = nn.Linear(143, width)
-        
-        # Проекция юзера (128 -> width)
-        self.user_proj = nn.Linear(128, width)
+        self.candidate_proj = nn.Sequential(
+            nn.Linear(143, width),
+            nn.LayerNorm(width),
+            nn.GELU(),
+        )
+
+        # Проекция юзера (129 -> width)
+        self.user_proj = nn.Sequential(
+            nn.Linear(129, width),
+            nn.LayerNorm(width),
+            nn.GELU(),
+        )
 
         # Паддинги берем из collate_fn
         self.hist_cat_emb = nn.Embedding(55, 8, padding_idx=54)
@@ -118,10 +126,13 @@ class RankingTransformerModel(nn.Module):
         hist_pooled = hist_sum / hist_lens # [B, width]
         
         # --- 3. СЛИЯНИЕ ЮЗЕРА И ИСТОРИИ ---
-        user_token_raw = self.user_proj(features["user_embedding"]) # [B, width]
+        # user_token_raw = self.user_proj(features["user_embedding"]) # [B, width]
+        u_flag = features["user_embedding_nonzero"].unsqueeze(-1).float()
+        user_features = torch.cat([features["user_embedding"], u_flag], dim=-1)  # [B, 129]
+        user_token = self.user_proj(user_features).unsqueeze(1)  # [B, 1, width]
         
         # Склеиваем и проецируем обратно в width
-        fused_user = self.user_fusion(torch.cat([user_token_raw, hist_pooled], dim=-1))
+        fused_user = self.user_fusion(torch.cat([user_token, hist_pooled], dim=-1))
         
         # Делаем его 0-м токеном: [B, 1, width]
         user_token = fused_user.unsqueeze(1)
