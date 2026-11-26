@@ -100,6 +100,7 @@ class ListNetLoss(nn.Module):
         self.temperature = temperature
 
     def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        assert not torch.isnan(scores).any(), "NaN пришел прямо из модели!"
         # Оставляем только те ленты, где есть позитивы
         target_sum = target.sum(dim=1)
         valid_feeds = target_sum > 0
