@@ -141,6 +141,39 @@ class RankingTransformerModel(nn.Module):
         return scores
 
 
+class SequenceCrossLayer(nn.Module):
+    def __init__(self, in_dim: int, num_layers: int = 2, rank: int | None = None):
+        super().__init__()
+        self.num_layers = num_layers
+        self.rank = rank  # None -> скалярный DCN-v1, иначе low-rank DCN-v2
+        if rank is None:
+            self.weights = nn.ParameterList([
+                nn.Parameter(torch.empty(in_dim, 1)) for _ in range(num_layers)
+            ])
+        else:
+            self.weights_u = nn.ParameterList([
+                nn.Parameter(torch.empty(in_dim, rank)) for _ in range(num_layers)
+            ])
+            self.weights_v = nn.ParameterList([
+                nn.Parameter(torch.empty(in_dim, rank)) for _ in range(num_layers)
+            ])
+        self.biases = nn.ParameterList([
+            nn.Parameter(torch.zeros(in_dim)) for _ in range(num_layers)
+        ])
+        for params in getattr(self, "weights", []) + getattr(self, "weights_u", []) + getattr(self, "weights_v", []):
+            nn.init.xavier_normal_(params)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_0 = x
+        for i in range(self.num_layers):
+            if self.rank is None:
+                proj = x @ self.weights[i]                        # (B,L,1), проще и быстрее einsum
+            else:
+                proj = (x @ self.weights_v[i]) @ self.weights_u[i].transpose(0, 1)  # (B,L,D)
+            x = x_0 * proj + self.biases[i] + x
+        return x
+
+
 class ListwiseTransformerModel(nn.Module):
     """
     Listwise Reranker с Cross-Attention историей (DIN-style).
@@ -187,6 +220,13 @@ class ListwiseTransformerModel(nn.Module):
             nn.LayerNorm(width),
             nn.GELU()
         )
+
+        # --- DCN для истории ---
+        self.hist_dcn = SequenceCrossLayer(in_dim=146, num_layers=2, rank=36)  # 146/4
+        self.hist_dcn_norm = nn.LayerNorm(146)          # защита от масштаба
+        self.hist_dcn_proj = nn.Linear(146, width)
+        nn.init.zeros_(self.hist_dcn_proj.weight)       # старт == baseline
+        nn.init.zeros_(self.hist_dcn_proj.bias)
         
         # --- ATTENTION БЛОКИ ---
         # 1. Cross-Attention: Кандидаты смотрят на Историю
@@ -251,6 +291,8 @@ class ListwiseTransformerModel(nn.Module):
         ], dim=-1)
         
         hist_tokens = self.hist_proj(hist_features) # [B, H, width]
+        crossed = self.hist_dcn(self.hist_dcn_norm(hist_features))         # ветка кроссов
+        hist_tokens = hist_tokens + self.hist_dcn_proj(crossed)            # суммарный фьюжн
 
         # --- позиционное кодирование истории ---
         H = hist_tokens.size(1)
