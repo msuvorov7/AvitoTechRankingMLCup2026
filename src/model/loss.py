@@ -100,31 +100,47 @@ class ListNetLoss(nn.Module):
         self.temperature = temperature
 
     def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        # Уводим паддинг в -inf, чтобы Softmax дал им 0% вероятности
-        scores = scores.masked_fill(~mask, float('-inf'))
-        
-        # Считаем количество позитивов в каждой ленте
-        target_sum = target.sum(dim=1, keepdim=True)
-        
-        # Оставляем только те ленты, где есть хотя бы 1 позитив 
-        # (ленты без позитивов не дают градиента для ранжирования)
-        valid_feeds = (target_sum > 0).squeeze(-1)
+        # Оставляем только те ленты, где есть позитивы
+        target_sum = target.sum(dim=1)
+        valid_feeds = target_sum > 0
         
         if not valid_feeds.any():
-            return scores.sum() * 0.0
-            # return torch.tensor(0.0, device=scores.device, requires_grad=True)
+            return torch.tensor(0.0, device=scores.device, requires_grad=True)
             
-        scores_valid = scores[valid_feeds]
-        target_valid = target[valid_feeds]
-        target_sum_valid = target_sum[valid_feeds]
+        scores_v = scores[valid_feeds] / self.temperature
+        target_v = target[valid_feeds]
+        mask_v = mask[valid_feeds]
         
-        # Превращаем таргеты в вероятностное распределение (сумма = 1)
-        target_prob = target_valid / target_sum_valid
+        # 1. Нормализуем таргеты
+        target_prob = target_v / target_sum[valid_feeds].unsqueeze(-1)
         
-        # Считаем Log-Softmax от скоров модели
-        log_probs = F.log_softmax(scores_valid / self.temperature, dim=1)
+        # 2. Ручной, OOM-safe и Mask-aware Log-Softmax
+        # Чтобы избежать переполнения (Overflow), вычитаем максимум (только по валидным!)
+        # masked_fill здесь нужен только для поиска максимума, чтобы паддинг не стал максимумом
+        max_scores = scores_v.masked_fill(~mask_v, float('-inf')).max(dim=1, keepdim=True).values
         
-        # Считаем Cross-Entropy между идеальным распределением и предсказанным
-        loss = -(target_prob * log_probs).sum(dim=1).mean()
+        # Вычитаем максимум
+        shifted_scores = scores_v - max_scores
+        
+        # Считаем экспоненты (для паддинга принудительно ставим 0.0)
+        exp_scores = torch.exp(shifted_scores).masked_fill(~mask_v, 0.0)
+        
+        # Сумма экспонент по ленте (паддинг не участвует, так как он 0.0)
+        sum_exp = exp_scores.sum(dim=1, keepdim=True)
+        
+        # Защита от деления на ноль (хотя sum_exp всегда >= 1.0 из-за максимума)
+        log_sum_exp = torch.log(sum_exp + 1e-8)
+        
+        # Финальный Log-Softmax (только для валидных элементов)
+        log_probs = shifted_scores - log_sum_exp
+        
+        # 3. Считаем лосс
+        elementwise_loss = target_prob * log_probs
+        
+        # Зануляем лосс на паддинге (теперь там нет -inf, там обычные числа, так что NaN не будет!)
+        elementwise_loss = elementwise_loss.masked_fill(~mask_v, 0.0)
+        
+        # Суммируем по ленте и берем среднее
+        loss = -elementwise_loss.sum(dim=1).mean()
         
         return loss
