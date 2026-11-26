@@ -146,6 +146,7 @@ class SequenceCrossLayer(nn.Module):
         super().__init__()
         self.num_layers = num_layers
         self.rank = rank  # None -> скалярный DCN-v1, иначе low-rank DCN-v2
+
         if rank is None:
             self.weights = nn.ParameterList([
                 nn.Parameter(torch.empty(in_dim, 1)) for _ in range(num_layers)
@@ -157,11 +158,20 @@ class SequenceCrossLayer(nn.Module):
             self.weights_v = nn.ParameterList([
                 nn.Parameter(torch.empty(in_dim, rank)) for _ in range(num_layers)
             ])
+        # biases сразу нулевые — отдельная инициализация не нужна
         self.biases = nn.ParameterList([
             nn.Parameter(torch.zeros(in_dim)) for _ in range(num_layers)
         ])
-        for params in getattr(self, "weights", []) + getattr(self, "weights_u", []) + getattr(self, "weights_v", []):
-            nn.init.xavier_normal_(params)
+
+        self._reset_parameters()
+
+    def _reset_parameters(self):
+        # Xavier для всех матричных весов (в т.ч. weight формы (D, 1) у DCN-v1);
+        # biases уже zeros, а p.dim() > 1 их отсеивает
+        for p in self.parameters():
+            if p.dim() > 1:
+                nn.init.xavier_normal_(p)
+
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_0 = x
