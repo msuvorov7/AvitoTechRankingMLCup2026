@@ -167,6 +167,12 @@ class ListwiseTransformerModel(nn.Module):
         self.hist_cat_emb = nn.Embedding(category_vocab_size, category_dim, padding_idx=54)
         self.hist_type_emb = nn.Embedding(12, 4, padding_idx=0)
         self.hist_source_emb = nn.Embedding(32, 4, padding_idx=0)
+
+        # --- ПОЗИЦИИ ---
+        # Позиционные эмбеддинги истории (recency): позиция 0 = самое свежее
+        self.max_hist_len = 256  # реальный максимум из данных
+        self.hist_pos_emb = nn.Embedding(self.max_hist_len, width)
+        nn.init.zeros_(self.hist_pos_emb.weight)  # старт == baseline
         
         # --- ПРОЕКЦИИ ---
         # numeric(5) + item_emb(128) + flags(2) + category(8) = 143
@@ -245,6 +251,13 @@ class ListwiseTransformerModel(nn.Module):
         ], dim=-1)
         
         hist_tokens = self.hist_proj(hist_features) # [B, H, width]
+
+        # --- позиционное кодирование истории ---
+        H = hist_tokens.size(1)
+        pos_ids = torch.arange(H, device=hist_tokens.device)
+        hist_tokens = hist_tokens + self.hist_pos_emb(pos_ids).unsqueeze(0)
+        # обнуляем паддинг, чтобы он не нёс позиционного сигнала
+        hist_tokens = hist_tokens * features["history_mask"].unsqueeze(-1).to(hist_tokens.dtype)
 
         # ==========================================
         # 2. CROSS-ATTENTION (Кандидаты -> История)
