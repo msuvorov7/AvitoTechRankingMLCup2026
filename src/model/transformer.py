@@ -142,46 +142,58 @@ class RankingTransformerModel(nn.Module):
 
 
 class SequenceCrossLayer(nn.Module):
-    def __init__(self, in_dim: int, num_layers: int = 2, rank: int | None = None):
+    """
+    Оптимизированная версия Cross Network (DCN).
+    Формула: x_{l+1} = x_0 * (W_l * x_l) + b_l + x_l
+    Использует torch.einsum для быстрой работы на GPU и безопасного экспорта в ONNX.
+    """
+    def __init__(
+        self,
+        in_dim: int,
+        num_layers: int = 2 # Снизили дефолт до 2 для предотвращения переобучения
+    ):
         super().__init__()
+        self.in_dim = in_dim
         self.num_layers = num_layers
-        self.rank = rank  # None -> скалярный DCN-v1, иначе low-rank DCN-v2
 
-        if rank is None:
-            self.weights = nn.ParameterList([
-                nn.Parameter(torch.empty(in_dim, 1)) for _ in range(num_layers)
-            ])
-        else:
-            self.weights_u = nn.ParameterList([
-                nn.Parameter(torch.empty(in_dim, rank)) for _ in range(num_layers)
-            ])
-            self.weights_v = nn.ParameterList([
-                nn.Parameter(torch.empty(in_dim, rank)) for _ in range(num_layers)
-            ])
-        # biases сразу нулевые — отдельная инициализация не нужна
+        # В PyTorch ParameterList удобнее и безопаснее для экспорта, чем один большой тензор
+        self.weights = nn.ParameterList([
+            nn.Parameter(torch.empty(in_dim, 1)) for _ in range(num_layers)
+        ])
         self.biases = nn.ParameterList([
-            nn.Parameter(torch.zeros(in_dim)) for _ in range(num_layers)
+            nn.Parameter(torch.empty(in_dim)) for _ in range(num_layers)
         ])
 
         self._reset_parameters()
 
     def _reset_parameters(self):
-        # Xavier для всех матричных весов (в т.ч. weight формы (D, 1) у DCN-v1);
-        # biases уже zeros, а p.dim() > 1 их отсеивает
-        for p in self.parameters():
-            if p.dim() > 1:
-                nn.init.xavier_normal_(p)
-
+        # Инициализация Ксавье (Xavier) для весов и нули для смещений
+        for w in self.weights:
+            nn.init.xavier_normal_(w)
+        for b in self.biases:
+            nn.init.zeros_(b)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x shape: [batch_size, seq_len, in_dim]
         x_0 = x
+        x_l = x
+
         for i in range(self.num_layers):
-            if self.rank is None:
-                proj = x @ self.weights[i]                        # (B,L,1), проще и быстрее einsum
-            else:
-                proj = (x @ self.weights_v[i]) @ self.weights_u[i].transpose(0, 1)  # (B,L,D)
-            x = x_0 * proj + self.biases[i] + x
-        return x
+            # 1. Считаем скалярное произведение (проекцию) вектора фичей на веса
+            # x_l: [B, L, D], weight: [D, 1] -> proj: [B, L, 1]
+            # einsum 'b l d, d o -> b l o' означает: умножь последние измерения и сложи
+            proj = torch.einsum('bld,do->blo', x_l, self.weights[i])
+            
+            # 2. Умножаем оригинальный вход на эту проекцию (Feature Crossing)
+            # x_0: [B, L, D] * proj: [B, L, 1] -> cross: [B, L, D]
+            cross = x_0 * proj
+            
+            # 3. Добавляем bias и residual connection (x_l)
+            # bias: [D] автоматически бродкастится до [B, L, D]
+            x_l = cross + self.biases[i] + x_l
+
+        return x_l
+
 
 
 class ListwiseTransformerModel(nn.Module):
