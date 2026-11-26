@@ -244,7 +244,7 @@ class ListwiseTransformerModel(nn.Module):
         )
 
         # --- DCN для истории ---
-        self.hist_dcn = SequenceCrossLayer(in_dim=146, num_layers=2, rank=36)  # 146/4
+        self.hist_dcn = SequenceCrossLayer(in_dim=146, num_layers=2)  # 146/4
         self.hist_dcn_norm = nn.LayerNorm(146)          # защита от масштаба
         self.hist_dcn_proj = nn.Linear(146, width)
         nn.init.zeros_(self.hist_dcn_proj.weight)       # старт == baseline
