@@ -176,7 +176,7 @@ class RopeFormerModel(nn.Module):
         
         # --- 2. ЭНКОДЕР ИСТОРИИ (Relative Positions) ---
         self.hist_encoder = nn.ModuleList([
-            RelPosTransformerLayer(encoder_dim=width, num_heads=num_heads, dropout=dropout)
+            RoPETformerLayer(encoder_dim=width, num_heads=num_heads, dropout=dropout)
             for _ in range(hist_layers)
         ])
         
