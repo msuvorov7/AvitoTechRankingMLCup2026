@@ -88,3 +88,39 @@ class FlattenedBCELoss(nn.Module):
             
         # Считаем стандартный средний BCE
         return F.binary_cross_entropy_with_logits(valid_scores, valid_target)
+
+
+class ListNetLoss(nn.Module):
+    """
+    Listwise функция потерь. Оптимизирует весь список кандидатов целиком.
+    Идеально коррелирует с метриками ранжирования (NDCG).
+    """
+    def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        # Уводим паддинг в -inf, чтобы Softmax дал им 0% вероятности
+        scores = scores.masked_fill(~mask, float('-inf'))
+        
+        # Считаем количество позитивов в каждой ленте
+        target_sum = target.sum(dim=1, keepdim=True)
+        
+        # Оставляем только те ленты, где есть хотя бы 1 позитив 
+        # (ленты без позитивов не дают градиента для ранжирования)
+        valid_feeds = (target_sum > 0).squeeze(-1)
+        
+        if not valid_feeds.any():
+            return scores.sum() * 0.0
+            # return torch.tensor(0.0, device=scores.device, requires_grad=True)
+            
+        scores_valid = scores[valid_feeds]
+        target_valid = target[valid_feeds]
+        target_sum_valid = target_sum[valid_feeds]
+        
+        # Превращаем таргеты в вероятностное распределение (сумма = 1)
+        target_prob = target_valid / target_sum_valid
+        
+        # Считаем Log-Softmax от скоров модели
+        log_probs = F.log_softmax(scores_valid, dim=1)
+        
+        # Считаем Cross-Entropy между идеальным распределением и предсказанным
+        loss = -(target_prob * log_probs).sum(dim=1).mean()
+        
+        return loss
