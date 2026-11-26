@@ -95,35 +95,31 @@ class ListNetLoss(nn.Module):
     Listwise функция потерь. Оптимизирует весь список кандидатов целиком.
     Идеально коррелирует с метриками ранжирования (NDCG).
     """
-    def __init__(self, temperature: float = 1.0):
+    def __init__(self, temperature: float = 2.0):
         super().__init__()
         self.temperature = temperature
 
     def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        # 1. Отбираем только ленты с позитивами
         target_sum = target.sum(dim=1)
         valid_feeds = target_sum > 0
         
         if not valid_feeds.any():
             return torch.tensor(0.0, device=scores.device, requires_grad=True)
             
-        scores_v = scores[valid_feeds]
+        scores_v = scores[valid_feeds] / self.temperature
         target_v = target[valid_feeds]
         mask_v = mask[valid_feeds]
         
+        # 2. Уводим паддинг в -inf, чтобы CrossEntropy дал им 0% вероятности
+        scores_v = scores_v.masked_fill(~mask_v, float('-inf'))
+        
+        # 3. Превращаем таргеты в вероятностное распределение (сумма = 1)
+        # Это будут наши "мягкие" метки (soft labels) для CrossEntropy
         target_prob = target_v / target_sum[valid_feeds].unsqueeze(-1)
         
-        # ЗАЩИТА: Ограничиваем логиты, чтобы экспонента не взорвалась при backward
-        scores_v = torch.clamp(scores_v / self.temperature, min=-50.0, max=50.0)
-        
-        max_scores = scores_v.masked_fill(~mask_v, float('-inf')).max(dim=1, keepdim=True).values
-        shifted_scores = scores_v - max_scores
-        exp_scores = torch.exp(shifted_scores).masked_fill(~mask_v, 0.0)
-        sum_exp = exp_scores.sum(dim=1, keepdim=True)
-        log_sum_exp = torch.log(sum_exp + 1e-8)
-        log_probs = shifted_scores - log_sum_exp
-        
-        elementwise_loss = target_prob * log_probs
-        elementwise_loss = elementwise_loss.masked_fill(~mask_v, 0.0)
-        loss = -elementwise_loss.sum(dim=1).mean()
+        # 4. Считаем встроенный CrossEntropyLoss
+        # Он ожидает логиты [B, M] и мягкие таргеты [B, M]
+        loss = F.cross_entropy(scores_v, target_prob, reduction='mean')
         
         return loss
