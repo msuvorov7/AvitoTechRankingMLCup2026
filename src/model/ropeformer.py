@@ -60,7 +60,6 @@ class RelPositionMultiHeadAttention(nn.Module):
         self.linear_v = nn.Linear(n_feat, n_feat, bias=True)
         self.linear_out = nn.Linear(n_feat, n_feat, bias=True)
         self.linear_pos = nn.Linear(n_feat, n_feat, bias=False)
-
         self.pos_bias_u = nn.Parameter(torch.zeros(self.h, self.d_k))
         self.pos_bias_v = nn.Parameter(torch.zeros(self.h, self.d_k))
 
@@ -69,17 +68,17 @@ class RelPositionMultiHeadAttention(nn.Module):
         q = self.linear_q(query).view(batch_size, -1, self.h, self.d_k).transpose(1, 2)
         k = self.linear_k(key).view(batch_size, -1, self.h, self.d_k).transpose(1, 2)
         v = self.linear_v(value).view(batch_size, -1, self.h, self.d_k).transpose(1, 2)
-        # q/k/v = [batch_size, num_heads, seq_len, d_k]
         return q, k, v
 
     def rel_shift(self, x: torch.Tensor) -> torch.Tensor:
-        """Безопасный сдвиг через gather (O(T^2))"""
-        t = x.size(-2)
-        i = torch.arange(t, device=x.device).unsqueeze(1)
-        j = torch.arange(t, device=x.device).unsqueeze(0)
-        idx = i - j + t - 1
-        idx_expanded = idx.expand(x.size(0), x.size(1), t, t)
-        return x.gather(-1, idx_expanded)
+        """Сдвиг через gather с паддингом до 2t-1 (иначе idx выйдет за границы)."""
+        b, h, t, _ = x.shape
+        pad = x.new_zeros(b, h, t, t - 1)
+        x_padded = torch.cat([x, pad], dim=-1)  # (b, h, t, 2t-1)
+        i = torch.arange(t, device=x.device)
+        idx = i.unsqueeze(1) - i.unsqueeze(0) + t - 1  # (t, t), значения 0..2t-2
+        idx = idx.view(1, 1, t, t).expand(b, h, t, t)
+        return x_padded.gather(-1, idx)
 
     def forward(self, query, key, value, pos_emb, padding_mask):
         batch_size = query.size(0)
@@ -92,20 +91,29 @@ class RelPositionMultiHeadAttention(nn.Module):
 
         matrix_bd = torch.matmul(q_with_bias_v, p.transpose(-2, -1))
         matrix_bd = self.rel_shift(matrix_bd)
-
-        scale_factor = 1 / math.sqrt(self.d_k)
-        matrix_bd *= scale_factor
+        matrix_bd = matrix_bd * (1 / math.sqrt(self.d_k))
 
         if padding_mask is not None:
-            # padding_mask: (B, T) где True - это паддинг
-            mask = padding_mask.unsqueeze(1).unsqueeze(1) # (B, 1, 1, T)
-            matrix_bd = matrix_bd.masked_fill(mask, float('-inf'))
+            # padding_mask: (B, T), True = паддинг
+            key_mask = padding_mask
+            # --- ЗАЩИТА ОТ ПУСТОЙ ИСТОРИИ ---
+            # Если все ключи замаскированы, softmax даст NaN.
+            # Разрешаем таким строкам смотреть на позицию 0:
+            # она паддинговая, её значение ~0 (pad_value=0 -> proj(0)... см. примечание ниже),
+            # и после attention её выход всё равно не попадёт в скоринг.
+            all_pad = key_mask.all(dim=-1)  # (B,)
+            if all_pad.any():
+                key_mask = key_mask.clone()
+                key_mask[all_pad, 0] = False
+
+            # (B, T) -> (B, 1, 1, T), broadcast на (B, H, Tq, Tk)
+            matrix_bd = matrix_bd.masked_fill(key_mask[:, None, None, :], float('-inf'))
 
         with torch.nn.attention.sdpa_kernel([SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION]):
             out = torch.nn.functional.scaled_dot_product_attention(
                 q_with_bias_u, k, v, attn_mask=matrix_bd, dropout_p=0.1
             )
-            
+
         out = out.transpose(1, 2).reshape(batch_size, -1, self.h * self.d_k)
         return self.linear_out(out)
 
@@ -154,23 +162,6 @@ class RelPosTransformerLayer(nn.Module):
         x = self.norm_ffn(x)
         x = self.ffn(x)
         x = residual + x # Dropout уже внутри FFN
-
-        # Безопасное маскирование паддинга (защита от утечки bias из FFN)
-        if padding_mask is not None:
-            mask = padding_mask.unsqueeze(1).unsqueeze(1) # (B, 1, 1, T)
-            
-            # ЗАЩИТА ОТ NAN: Проверяем, есть ли полностью пустые строки
-            # mask: True - это паддинг. Если all(True), значит история пустая.
-            is_all_pad = mask.all(dim=-1, keepdim=True) # [B, 1, 1, 1]
-            
-            # Снимаем маску с первого элемента (индекс 0) для пустых историй,
-            # чтобы Softmax выдал 1.0 на первом элементе, а не NaN на всех.
-            # На результат это не повлияет, так как Value первого элемента тоже обнулено.
-            safe_mask = mask.clone()
-            safe_mask[:, :, :, 0] = safe_mask[:, :, :, 0] & (~is_all_pad.squeeze(-1))
-            
-            x = x.masked_fill(safe_mask, float('-inf'))
-
         return x
 
 
@@ -294,14 +285,18 @@ class RopeFormerModel(nn.Module):
         hist_tokens = self.hist_proj(hist_features) # [B, H, width]
 
         # ==========================================
-        # 2. ЭНКОДЕР ИСТОРИИ (RoPE)
+        # 2. ЭНКОДЕР ИСТОРИИ
         # ==========================================
-        hist_pad_mask = ~features["history_mask"] # True = паддинг
-        
-        # Получаем позиционные эмбеддинги
+        hist_pad_mask = ~features["history_mask"]  # True = паддинг
+
+        # Защита от пустой истории для ОБЕХ используемых масок:
+        # и здесь (cross_attn), и внутри hist_encoder.
+        empty_hist = features["history_mask"].sum(dim=-1) == 0  # (B,)
+        if empty_hist.any():
+            hist_pad_mask = hist_pad_mask.clone()
+            hist_pad_mask[empty_hist, 0] = False
+
         hist_tokens, pos_emb = self.pos_encoder(hist_tokens)
-        
-        # Прогоняем через слои
         for layer in self.hist_encoder:
             hist_tokens = layer(hist_tokens, pos_emb, padding_mask=hist_pad_mask)
 
