@@ -217,7 +217,7 @@ class RopeFormerModel(nn.Module):
         # ==========================================
 
         # Сборка кандидатов
-        c_flags = c_flags = torch.stack([
+        c_flags = torch.stack([
             features["candidate_embedding_present"],
             features["candidate_embedding_nonzero"]
         ], dim=-1).to(dtype=torch.float32)
@@ -237,7 +237,7 @@ class RopeFormerModel(nn.Module):
         user_token = self.user_proj(user_features).unsqueeze(1) # [B, 1, width]
         
         # Сборка истории
-        h_flags = h_flags = torch.stack([
+        h_flags = torch.stack([
             features["history_embedding_present"],
             features["history_embedding_nonzero"]
         ], dim=-1).to(dtype=torch.float32)
@@ -255,6 +255,14 @@ class RopeFormerModel(nn.Module):
         # 2. ЭНКОДЕР ИСТОРИИ
         # ==========================================
         hist_pad_mask = ~features["history_mask"]  # True = паддинг
+
+        # [ГЛОБАЛЬНЫЙ ФИКС NaN]: Защита от полностью пустых историй
+        # Если у юзера нет истории (вся маска True), Attention выдаст NaN при Softmax(-inf).
+        # Мы принудительно снимаем маску с первого токена (индекс 0) для таких юзеров.
+        # Так как сам токен в датасете забит нулями, он не внесет шума, но спасет математику.
+        is_all_pad = hist_pad_mask.all(dim=1, keepdim=True) # [B, 1]
+        hist_pad_mask = hist_pad_mask.clone()
+        hist_pad_mask[:, 0] = hist_pad_mask[:, 0] & ~is_all_pad.squeeze(1)
 
         for layer in self.hist_encoder:
             hist_tokens = layer(hist_tokens, padding_mask=hist_pad_mask)
