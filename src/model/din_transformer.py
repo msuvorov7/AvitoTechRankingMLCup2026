@@ -307,7 +307,7 @@ class InteractionScoringHead(nn.Module):
         
         self.mlp = nn.Sequential(
             nn.Linear(input_dim, width),
-            nn.LayerNorm(width * 2),
+            nn.LayerNorm(width),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(width, 1),
