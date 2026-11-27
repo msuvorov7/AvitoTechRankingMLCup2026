@@ -82,7 +82,7 @@ class RankingTransformerModel(nn.Module):
         # Финальный скоринг
         self.score_head = nn.Linear(width, 1)
 
-    def forward(self, features: dict[str, torch.Tensor]) -> torch.Tensor:
+    def forward(self, features: dict[str, torch.Tensor], metadata: dict[str, torch.Tensor] = None) -> torch.Tensor:
         B, M = features["candidate_mask"].shape
         device = features["candidate_mask"].device
 
