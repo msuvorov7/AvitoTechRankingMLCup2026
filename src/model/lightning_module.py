@@ -38,15 +38,16 @@ class RankingLightningModule(pl_lightning.LightningModule):
         # Для трейна обычно достаточно считать только полный NDCG, чтобы не тормозить обучение
         self.train_ndcg = FeedNDCGMetric(cutoff=None)
 
-    def forward(self, features: dict[str, torch.Tensor]) -> torch.Tensor:
-        return self.model(features)
+    def forward(self, features: dict[str, torch.Tensor], metadata: dict[str, torch.Tensor] = None) -> torch.Tensor:
+        return self.model(features, metadata)
 
     def _get_batch_target(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         return batch["target"], batch["features"]["candidate_mask"]
 
     def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
         features = batch["features"]
-        scores = self.model(features)
+        metadata = batch["metadata"]
+        scores = self(features, metadata)
 
         target, candidate_mask = self._get_batch_target(batch)
 
@@ -63,7 +64,8 @@ class RankingLightningModule(pl_lightning.LightningModule):
 
     def validation_step(self, batch: dict, batch_idx: int) -> None:
         features = batch["features"]
-        scores = self.model(features)
+        metadata = batch["metadata"]
+        scores = self(features, metadata)
         target, candidate_mask = self._get_batch_target(batch)
 
         loss = self.loss_fn(scores, target, candidate_mask)
@@ -80,7 +82,8 @@ class RankingLightningModule(pl_lightning.LightningModule):
 
     def predict_step(self, batch: dict, batch_idx: int, dataloader_idx: int = 0) -> dict[str, torch.Tensor]:
         features = batch["features"]
-        scores = self.model(features)
+        metadata = batch["metadata"]
+        scores = self(features, metadata)
 
         return {
             "scores": scores,
