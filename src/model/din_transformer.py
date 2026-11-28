@@ -181,48 +181,6 @@ class HistoryEncoderBlock(nn.Module):
 
 class CrossDecoderBlock(nn.Module):
     """
-    Полноценный слой декодера: Cross-Attention + FFN.
-    Кандидаты (Query) вытягивают контекст из Истории (Key/Value).
-    """
-    def __init__(self, width: int, num_heads: int, dropout: float = 0.1):
-        super().__init__()
-        self.cross_attn = nn.MultiheadAttention(
-            width, num_heads, dropout=dropout, batch_first=True)
-        self.norm1 = nn.LayerNorm(width)
-        self.dropout1 = nn.Dropout(dropout)
-        
-        self.ffn = nn.Sequential(
-            nn.Linear(width, width * 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(width * 2, width),
-            nn.Dropout(dropout)
-        )
-        self.norm2 = nn.LayerNorm(width)
-
-    def forward(self, cand_tokens: torch.Tensor, hist_tokens: torch.Tensor, hist_mask: torch.Tensor) -> torch.Tensor:
-        pad_mask = ~hist_mask
-        is_empty = pad_mask.all(dim=1)
-        if is_empty.any():
-            pad_mask = pad_mask.clone()
-            pad_mask[is_empty, 0] = False
-
-        attn_out, _ = self.cross_attn(
-            query=cand_tokens, key=hist_tokens, value=hist_tokens, 
-            key_padding_mask=pad_mask, need_weights=False
-        )
-        
-        # Зачищаем мусор для пустых историй
-        if is_empty.any():
-            attn_out[is_empty] = 0.0
-            
-        x = self.norm1(cand_tokens + self.dropout1(attn_out))
-        x = self.norm2(x + self.ffn(x))
-        return x
-
-
-class CrossDecoderBlock(nn.Module):
-    """
     Блок обогащения кандидатов контекстом из истории (DIN-style).
     
     Архитектура (Pre-LayerNorm):
@@ -470,6 +428,7 @@ class DINTransformerModel(nn.Module):
             # Fallback для тестов без метадаты
             h_emb = torch.zeros(B, 4, device=device)
             d_emb = torch.zeros(B, 4, device=device)
+            raise ValueError("metadata.timestamp is required")
             
         user_raw = torch.cat([
             features["user_embedding"],
