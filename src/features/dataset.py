@@ -420,6 +420,10 @@ class RankingFeedDataset(IterableDataset):
                 row["item_id"],
                 dtype=torch.long,
             ),
+            "history_item_id": torch.tensor(
+                row["history__item_id"],
+                dtype=torch.long,
+            ),
             "candidate_length": candidate_len,
             "history_length": history_len,
         }
@@ -427,11 +431,6 @@ class RankingFeedDataset(IterableDataset):
         if self.include_diagnostics:
             metadata["candidate_embedding_idx"] = torch.tensor(
                 row["item_id__embedding_idx"],
-                dtype=torch.long,
-            )
-
-            metadata["history_item_id"] = torch.tensor(
-                row["history__item_id"],
                 dtype=torch.long,
             )
 
