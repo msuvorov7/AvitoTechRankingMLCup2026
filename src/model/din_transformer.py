@@ -70,8 +70,7 @@ class FeatureEmbeddingBlock(nn.Module):
         # Параллельная ветка DCN
         if self.use_dcn:
             self.dcn_norm = nn.LayerNorm(input_dim)
-            # Предполагается, что SequenceCrossLayer импортирован/определен
-            self.dcn = SequenceCrossLayer(in_dim=input_dim, num_layers=dcn_layers, rank=2)
+            self.dcn = SequenceCrossLayer(in_dim=input_dim, num_layers=dcn_layers, rank=32)
             self.dcn_proj = nn.Linear(input_dim, width)
             
             # Zero-Init: на старте обучения DCN-ветка выдает строгие нули.
