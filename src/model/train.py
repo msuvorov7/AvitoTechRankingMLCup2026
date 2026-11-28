@@ -11,7 +11,9 @@ import pytorch_lightning as plt
 from src.features.data_module import RankingDataModule
 from src.model.lightning_module import RankingLightningModule
 from src.model.baseline import RankingBaselineConfig, RankingBaselineModel
-from src.model.transformer import RankingTransformerModel, ListwiseTransformerModel
+from src.model.ranking_transformer import RankingTransformerModel
+from src.model.listwise_transformer import ListwiseTransformerModel
+from src.model.din_transformer import DINTransformerModel
 from src.model.ropeformer import RopeFormerModel
 
 
@@ -86,7 +88,7 @@ if __name__ == '__main__':
             lr_callback,
             checkpoint_callback,
         ],
-        gradient_clip_val=3,
+        gradient_clip_val=1,
         val_check_interval=2000,
         log_every_n_steps=10,
         enable_progress_bar=True,
@@ -118,11 +120,12 @@ if __name__ == '__main__':
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()
     # baseline_model = ListwiseTransformerModel()
-    baseline_model = RopeFormerModel()
+    # baseline_model = RopeFormerModel()
+    baseline_model = DINTransformerModel()
 
     lightning_model = RankingLightningModule(
         model=baseline_model,
-        learning_rate=5e-3,
+        learning_rate=5e-4,
         weight_decay=1e-3,
         pos_weight=10,
     )
