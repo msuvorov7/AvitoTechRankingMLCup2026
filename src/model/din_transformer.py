@@ -370,8 +370,8 @@ class DINTransformerModel(nn.Module):
         # 0. СЛОВАРИ ЭМБЕДДИНГОВ
         # ==========================================
         self.cat_emb = nn.Embedding(category_vocab_size, category_dim, padding_idx=54)
-        self.type_emb = nn.Embedding(12, 4, padding_idx=0)
-        self.source_emb = nn.Embedding(32, 4, padding_idx=0)
+        self.type_emb = nn.Embedding(12, 4, padding_idx=11)
+        self.source_emb = nn.Embedding(32, 4, padding_idx=31)
         
         # Эмбеддинги времени (извлекаются из timestamp)
         self.hour_emb = nn.Embedding(24, 4)
