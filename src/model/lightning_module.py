@@ -6,7 +6,7 @@ from torch.nn import functional as F
 import pytorch_lightning as pl_lightning
 from pytorch_lightning.utilities import grad_norm
 
-from src.model.loss import FeedAveragedBCELoss, FlattenedBCELoss, ListNetLoss
+from src.model.loss import FeedAveragedBCELoss, FlattenedBCELoss, ListNetLoss, LambdaLoss
 from src.model.metric import FeedNDCGMetric
 
 
@@ -26,8 +26,9 @@ class RankingLightningModule(pl_lightning.LightningModule):
         self.weight_decay = weight_decay
 
         # self.loss_fn = FeedAveragedBCELoss(pos_weight=pos_weight)
-        self.loss_fn = FlattenedBCELoss()
+        # self.loss_fn = FlattenedBCELoss()
         # self.loss_fn = ListNetLoss(temperature=2)
+        self.loss_fn = LambdaLoss()
         
         # Предполагаем, что FeedNDCGMetric - это класс, унаследованный от torchmetrics.Metric
         # Инициализируем три метрики для валидации
