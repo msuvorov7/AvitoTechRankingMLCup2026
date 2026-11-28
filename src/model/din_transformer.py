@@ -436,6 +436,9 @@ class DINTransformerModel(nn.Module):
         # Эмбеддинги времени (извлекаются из timestamp)
         self.hour_emb = nn.Embedding(24, 4)
         self.weekday_emb = nn.Embedding(7, 4)
+
+        # Extractors
+        self.match_extractor = MatchFeatureExtractor()
         
         # ==========================================
         # 1. ПОДГОТОВКА ПРИЗНАКОВ (FeatureEmbeddingBlock)
