@@ -91,15 +91,18 @@ class FlattenedBCELoss(nn.Module):
 
 
 class ListNetLoss(nn.Module):
-    """ListNet top-1 через F.kl_div.
+    """ListNet top-1 = CE(q, softmax(s/T)).
     - несколько позитивов: q = multi-hot / count
-    - ноль позитивов: лента исключается из лосса
+    - ноль позитивов: лента исключается
+    - label smoothing: конечный оптимум -> нет дрейфа логитов/роста градиентов
     """
-    def __init__(self, temperature: float = 1.0):
+    def __init__(self, temperature: float = 2.0, smoothing: float = 0.1):
         super().__init__()
+        assert smoothing >= 0.0
         self.T = temperature
+        self.smoothing = smoothing
 
-    def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, scores, target, mask):
         scores = scores.masked_fill(~mask, -1e4) / self.T
         target = target.float()
 
@@ -108,12 +111,14 @@ class ListNetLoss(nn.Module):
             return scores.sum() * 0.0
 
         q = target[valid]
-        q = q / q.sum(1, keepdim=True)                     # multi-hot -> распределение
-        log_p = F.log_softmax(scores[valid], dim=1)
-        q = target[valid] / target[valid].sum(1, keepdim=True)
+        q = q / q.sum(1, keepdim=True)
+        # smoothing: q > 0 у всех -> конечный оптимум
+        q = q * (1.0 - self.smoothing) + self.smoothing / q.size(1)
 
-        # суммируем KL и делим на число ЭЛЕМЕНТОВ, а не лент —
-        # масштаб градиента становится сопоставим с BCE-mean
+        log_p = F.log_softmax(scores[valid], dim=1)
+
+        # CE-форма KL (энтропия H(q) — константа, на градиенты не влияет);
+        # нормировка на элементы — масштаб градиента сопоставим с BCE-mean
         n_elem = mask[valid].sum()
         return F.kl_div(log_p, q, reduction="sum") / n_elem
 
