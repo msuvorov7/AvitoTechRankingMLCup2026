@@ -16,6 +16,8 @@ from src.model.listwise_transformer import ListwiseTransformerModel
 from src.model.din_transformer import DINTransformerModel
 from src.model.ropeformer import RopeFormerModel
 
+from src.model.loss import FeedAveragedBCELoss, FlattenedBCELoss, ListNetLoss, LambdaLoss
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -117,6 +119,11 @@ if __name__ == '__main__':
         dropout=0.1,
     )
 
+    # criterion = FeedAveragedBCELoss(pos_weight=pos_weight)
+    # criterion = FlattenedBCELoss()
+    # criterion = ListNetLoss(temperature=2)
+    criterion = LambdaLoss()
+
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()
     # baseline_model = ListwiseTransformerModel()
@@ -125,9 +132,9 @@ if __name__ == '__main__':
 
     lightning_model = RankingLightningModule(
         model=baseline_model,
+        criterion=criterion,
         learning_rate=5e-4,
-        weight_decay=1e-3,
-        pos_weight=10,
+        weight_decay=1e-2,
     )
 
     trainer.fit(
