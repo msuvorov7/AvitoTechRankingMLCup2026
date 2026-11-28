@@ -165,3 +165,24 @@ class LambdaLoss(nn.Module):
         if not valid.any():
             return scores.sum() * 0.0
         return loss_per_feed[valid].mean()
+
+
+class MixedRankingLoss(nn.Module):
+    """
+    Комбинирует Pointwise (BCE) и Listwise (ListNet/Lambda) лоссы.
+    alpha регулирует долю BCE (1.0 = только BCE, 0.0 = только Ranking).
+    """
+    def __init__(self, bce_loss_fn: nn.Module, rank_loss_fn: nn.Module, alpha: float = 0.5):
+        super().__init__()
+        self.bce_loss_fn = bce_loss_fn
+        self.rank_loss_fn = rank_loss_fn
+        self.alpha = alpha
+
+    def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        loss_bce = self.bce_loss_fn(scores, target, mask)
+        loss_rank = self.rank_loss_fn(scores, target, mask)
+        
+        # Логируем компоненты (опционально, если хочешь видеть их отдельно)
+        # print(f"BCE: {loss_bce.item():.4f}, Rank: {loss_rank.item():.4f}")
+        
+        return self.alpha * loss_bce + (1.0 - self.alpha) * loss_rank
