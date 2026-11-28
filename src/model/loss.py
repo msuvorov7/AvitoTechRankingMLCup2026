@@ -117,3 +117,51 @@ class ListNetLoss(nn.Module):
         n_elem = mask[valid].sum()
         return F.kl_div(log_p, q, reduction="sum") / n_elem
 
+
+class LambdaLoss(nn.Module):
+    """Pairwise logistic loss, взвешенный ΔNDCG (LambdaRank / LambdaLoss-ECE)."""
+    def __init__(self, temperature: float = 1.0, normalize: str = "pairs"):
+        super().__init__()
+        self.T = temperature
+        self.normalize = normalize  # "pairs" | "sum" | "none"
+
+    def forward(self, scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        B, M = scores.shape
+        device = scores.device
+        target = target.float()
+
+        with torch.no_grad():
+            # ранги (1-based) при текущих скорах
+            order = scores.argsort(dim=1, descending=True)
+            ranks = torch.empty_like(order)
+            ranks.scatter_(1, order, torch.arange(1, M + 1, device=device).expand_as(order))
+            disc = 1.0 / torch.log2(ranks.float() + 1.0)          # (B, M)
+
+            # IDCG каждой ленты (идеальный порядок по таргетам)
+            ideal = 1.0 / torch.log2(torch.arange(1, M + 1, device=device, dtype=torch.float32) + 1.0)
+            idcg = (target.sort(dim=1, descending=True).values * ideal).sum(1).clamp_min(1e-6)  # (B,)
+
+        # ΔNDCG-веса для всех пар (i, j)
+        dg = (target.unsqueeze(2) - target.unsqueeze(1)).abs()     # |G_i − G_j|
+        dp = (disc.unsqueeze(2) - disc.unsqueeze(1)).abs()         # |D(r_i) − D(r_j)|
+        W = dg * dp / idcg.view(-1, 1, 1)                          # (B, M, M)
+
+        # weighted pairwise logistic: для (позитив i, негатив j) хотим s_i > s_j
+        diff = scores.unsqueeze(2) - scores.unsqueeze(1)           # s_i − s_j
+        pair_loss = F.softplus(-diff / self.T)
+
+        pos_neg = (target.unsqueeze(2) > target.unsqueeze(1)) \
+                  & mask.unsqueeze(2) & mask.unsqueeze(1)          # только валидные pos-neg пары
+
+        wsum = (W * pos_neg).sum(dim=(1, 2))
+        loss_per_feed = (W * pair_loss * pos_neg).sum(dim=(1, 2))
+
+        if self.normalize == "pairs":
+            loss_per_feed = loss_per_feed / pos_neg.sum(dim=(1, 2)).clamp_min(1)
+        elif self.normalize == "sum":
+            loss_per_feed = loss_per_feed / wsum.clamp_min(1e-6)
+
+        valid = (target.sum(1) > 0) & (mask.sum(1) > 0)
+        if not valid.any():
+            return scores.sum() * 0.0
+        return loss_per_feed[valid].mean()
