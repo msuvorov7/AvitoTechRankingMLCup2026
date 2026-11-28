@@ -6,7 +6,6 @@ from torch.nn import functional as F
 import pytorch_lightning as pl_lightning
 from pytorch_lightning.utilities import grad_norm
 
-from src.model.loss import FeedAveragedBCELoss, FlattenedBCELoss, ListNetLoss, LambdaLoss
 from src.model.metric import FeedNDCGMetric
 
 
@@ -14,9 +13,9 @@ class RankingLightningModule(pl_lightning.LightningModule):
     def __init__(
         self,
         model: nn.Module,
+        criterion: nn.Module,
         learning_rate: float = 1e-3,
         weight_decay: float = 1e-4,
-        pos_weight: float = 10.0,
     ):
         super().__init__()
         self.save_hyperparameters(ignore=["model"])
@@ -24,11 +23,7 @@ class RankingLightningModule(pl_lightning.LightningModule):
         self.model = model
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
-
-        # self.loss_fn = FeedAveragedBCELoss(pos_weight=pos_weight)
-        # self.loss_fn = FlattenedBCELoss()
-        # self.loss_fn = ListNetLoss(temperature=2)
-        self.loss_fn = LambdaLoss()
+        self.loss_fn = criterion
         
         # Предполагаем, что FeedNDCGMetric - это класс, унаследованный от torchmetrics.Metric
         # Инициализируем три метрики для валидации
@@ -53,6 +48,18 @@ class RankingLightningModule(pl_lightning.LightningModule):
         target, candidate_mask = self._get_batch_target(batch)
 
         loss = self.loss_fn(scores, target, candidate_mask)
+
+        # --- 1. Размах скоров: маркер механизма роста норм (logit-дрейф) ---
+        self.log(
+            "score_spread", (scores.max(1).values - scores.min(1).values).mean().detach(),
+            on_step=True, on_epoch=True, reduce_fx="mean",
+        )
+
+        # --- 2. Весовой дрейф головы: оптимум listwise уводит её в бесконечность ---
+        self.log(
+            "head_wnorm", self.model.scoring_head.mlp[0].weight.norm().detach(),
+            on_step=False, on_epoch=True, reduce_fx="mean",
+        )
 
         # Логируем Loss
         self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True, batch_size=features["candidate_mask"].shape[0])
@@ -101,6 +108,14 @@ class RankingLightningModule(pl_lightning.LightningModule):
         
         if key in norms:
             self.log('gradient_norm', norms[key], on_step=True, on_epoch=False, prog_bar=True)
+
+        # топ-3 подмодуля по норме — раз в 1000 шагов, чтобы не засорять
+        if self.global_step % 1000 == 0:
+            per_param = {n: p.grad.norm().item() for n, p in self.named_parameters()
+                        if p.grad is not None}
+            top = sorted(per_param.items(), key=lambda kv: -kv[1])[:3]
+            for name, v in top:
+                self.log(f"gnorm/{name.replace('.', '/')}", v)
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
