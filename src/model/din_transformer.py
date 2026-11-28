@@ -252,106 +252,87 @@ class CrossDecoderBlock(nn.Module):
 
 class HardOverlapExtractor(nn.Module):
     """
-    Вычисляет жесткие (явные) пересечения между кандидатами и историей.
-    Возвращает тензор [B, M, 4] с признаками:
-    1. cat_match_count - количество совпадений по категории
-    2. cat_match_rate  - доля совпадений по категории от длины истории
-    3. item_match_count - количество точных совпадений по item_id
-    4. item_match_rate  - доля точных совпадений по item_id
+    Вычисляет явные пересечения между кандидатами и историей.
+    Возвращает тензор [B, M, 6] с признаками:
+    0: cat_match_count  - количество совпадений по категории
+    1: cat_match_rate   - доля совпадений по категории от длины истории
+    2: cat_recency      - свежесть последнего совпадения по категории: 1 / (rank + 1)
+    3: item_match_count - количество точных совпадений по item_id
+    4: item_match_rate  - доля точных совпадений по item_id
+    5: item_recency     - свежесть последнего совпадения по item_id
     """
     def __init__(self):
         super().__init__()
 
     def forward(self, features: dict[str, torch.Tensor], metadata: dict[str, torch.Tensor]) -> torch.Tensor:
         B, M = features["candidate_mask"].shape
+        H = features["history_mask"].shape[1]
+        device = features["candidate_mask"].device
         
-        # --- Маски ---
-        cand_mask_f = features["candidate_mask"].unsqueeze(-1).float()          # [B, M, 1]
-        cand_mask_3 = features["candidate_mask"].unsqueeze(2)                   # [B, M, 1] для [B,M,H]
-        hist_mask = features["history_mask"].unsqueeze(1) # [B, 1, H]
-        hist_len = features["history_mask"].sum(dim=1, keepdim=True).clamp(min=1.0) # [B, 1]
+        # --- Базовые маски ---
+        cand_mask = features["candidate_mask"].unsqueeze(2) # [B, M, 1]
+        hist_mask = features["history_mask"].unsqueeze(1)   # [B, 1, H]
         
-        # --- 1. Пересечение по категории ---
+        # Строгая маска валидных пар: отсекает паддинг с обеих сторон (защита от item_id=0)
+        valid_pairs = cand_mask & hist_mask                 # [B, M, H]
+        
+        # Длина истории для расчета rate (защита от деления на ноль)
+        hist_len = features["history_mask"].sum(dim=1, keepdim=True).unsqueeze(-1).clamp(min=1.0) # [B, 1, 1]
+        
+        # Вектор затухания для Recency: [1, 1/2, 1/3, ..., 1/H]
+        # Форма [1, 1, H], чтобы умножать (broadcasting) на матрицу совпадений
+        decay = 1.0 / (torch.arange(H, device=device, dtype=torch.float32) + 1.0)
+        decay = decay.view(1, 1, H)
+
+        # ==========================================
+        # 1. ПЕРЕСЕЧЕНИЕ ПО КАТЕГОРИИ
+        # ==========================================
         cand_cat = features["candidate_category"].unsqueeze(2) # [B, M, 1]
         hist_cat = features["history_category"].unsqueeze(1)   # [B, 1, H]
         
-        cat_match = (cand_cat == hist_cat) & (cand_cat > 0) & hist_mask & cand_mask_3
-        cat_count = cat_match.sum(dim=2, dtype=torch.float32)  # [B, M]
-        cat_rate = cat_count / hist_len                        # [B, M]
+        # Совпадение + Исключение категории 0 + Проверка на паддинг
+        cat_match = (cand_cat == hist_cat) & (cand_cat != 0) & valid_pairs
         
-        # --- 2. Пересечение по item_id (из metadata) ---
+        cat_count = cat_match.sum(dim=2, dtype=torch.float32) # [B, M]
+        cat_rate = cat_count / hist_len.squeeze(-1)           # [B, M]
+        
+        # Recency: умножаем True/False на затухание. 
+        # max() выберет максимальный decay (то есть самое свежее событие с наименьшим индексом).
+        # Если совпадений нет, max() даст 0.0.
+        cat_recency = (cat_match * decay).max(dim=2).values   # [B, M]
+
+        # ==========================================
+        # 2. ПЕРЕСЕЧЕНИЕ ПО ITEM_ID
+        # ==========================================
+        assert "candidate_item_id" in metadata and "history_item_id" in metadata, \
+            "MatchFeatureExtractor требует metadata с item_id (без fallback!)"
         if metadata is not None and "candidate_item_id" in metadata and "history_item_id" in metadata:
             cand_item = metadata["candidate_item_id"].unsqueeze(2) # [B, M, 1]
             hist_item = metadata["history_item_id"].unsqueeze(1)   # [B, 1, H]
             
-            item_match = (cand_item == hist_item) & hist_mask & cand_mask_3
+            # Совпадение + Проверка на паддинг (защита от ложных нулей)
+            item_match = (cand_item == hist_item) & valid_pairs
+            
             item_count = item_match.sum(dim=2, dtype=torch.float32)
-            item_rate = item_count / hist_len
+            item_rate = item_count / hist_len.squeeze(-1)
+            item_recency = (item_match * decay).max(dim=2).values
         else:
             item_count = torch.zeros_like(cat_count)
             item_rate = torch.zeros_like(cat_rate)
-            
-        # Собираем 4 новые фичи: [B, M, 4]
-        overlap_features = torch.stack([cat_count, cat_rate, item_count, item_rate], dim=-1)
-        overlap_features = overlap_features * cand_mask_f
+            item_recency = torch.zeros_like(cat_recency)
+
+        # ==========================================
+        # 3. СБОРКА
+        # ==========================================
+        overlap_features = torch.stack([
+            cat_count, cat_rate, cat_recency, 
+            item_count, item_rate, item_recency
+        ], dim=-1) # [B, M, 6]
+        
+        # Финальная зачистка на всякий случай (хотя valid_pairs уже отсекла паддинг)
+        overlap_features = overlap_features.masked_fill(~features["candidate_mask"].unsqueeze(-1), 0.0)
+        
         return overlap_features
-
-
-class MatchFeatureExtractor(nn.Module):
-    """
-    Явные пересечения кандидат <-> история.
-    Выход: [B, M, 6]:
-      0. cat_count_log1p   — log1p числа совпадений по категории
-      1. cat_rate          — доля совпадений по категории от |истории|
-      2. cat_recency       — 1/(pos+1) последнего (самого свежего) совпадения по категории
-      3. item_count_log1p  — log1p точных совпадений по item_id
-      4. item_rate         — доля точных совпадений
-      5. item_recency      — 1/(pos+1) последнего точного совпадения
-    Все фичи в ~[0, 1], паддинговые кандидаты занулены.
-    """
-    def __init__(self):
-        super().__init__()
-
-    def forward(self, features: dict, metadata: dict) -> torch.Tensor:
-        assert "candidate_item_id" in metadata and "history_item_id" in metadata, \
-            "MatchFeatureExtractor требует metadata с item_id (без fallback!)"
-
-        B, M = features["candidate_mask"].shape
-        H = features["history_mask"].shape[1]
-        device = features["candidate_mask"].device
-
-        hist_mask = features["history_mask"].unsqueeze(1)              # [B, 1, H]
-        cand_mask_3 = features["candidate_mask"].unsqueeze(2)          # [B, M, 1]
-        cand_mask_f = features["candidate_mask"].unsqueeze(-1).float() # [B, M, 1]
-        hist_len = features["history_mask"].sum(1, keepdim=True).clamp(min=1.0)  # [B, 1]
-
-        pos = torch.arange(H, device=device, dtype=torch.float32)      # 0 = самая свежая
-
-        def match_stats(match: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            # match: [B, M, H] bool
-            count = match.sum(dim=2, dtype=torch.float32)              # [B, M]
-            rate = count / hist_len
-            # индекс самой свежей позиции с совпадением; H = "нет совпадений"
-            idx = torch.where(match, pos.expand_as(match), torch.full_like(match, H, dtype=torch.float32))
-            idx = idx.min(dim=2).values                                # [B, M]
-            recency = torch.where(idx < H, 1.0 / (idx + 1.0), torch.zeros_like(idx))
-            return torch.log1p(count), rate.squeeze(-1) if rate.dim() == 3 else rate, recency
-
-        # --- по категории (исключаем unknown/pad код 0 с обеих сторон) ---
-        cand_cat = features["candidate_category"].unsqueeze(2)         # [B, M, 1]
-        hist_cat = features["history_category"].unsqueeze(1)           # [B, 1, H]
-        cat_match = (cand_cat == hist_cat) & (cand_cat > 0) & hist_mask & cand_mask_3
-        cat_cnt_l, cat_rate, cat_rec = match_stats(cat_match)
-
-        # --- по item_id ---
-        cand_item = metadata["candidate_item_id"].unsqueeze(2)
-        hist_item = metadata["history_item_id"].unsqueeze(1)
-        item_match = (cand_item == hist_item) & hist_mask & cand_mask_3
-        item_cnt_l, item_rate, item_rec = match_stats(item_match)
-
-        out = torch.stack([cat_cnt_l, cat_rate, cat_rec,
-                           item_cnt_l, item_rate, item_rec], dim=-1)   # [B, M, 6]
-        return out * cand_mask_f   # паддинговые кандидаты -> строгий ноль
 
 
 class InteractionScoringHead(nn.Module):
@@ -359,12 +340,12 @@ class InteractionScoringHead(nn.Module):
     Финальный слой скоринга (Siamese Interaction).
     Явно перемножает и вычитает обновленные токены пользователя и кандидатов.
     """
-    def __init__(self, width: int, extra_dim: int = 0, dropout: float = 0.1):
+    def __init__(self, width: int, dropout: float = 0.1):
         super().__init__()
         
         # Входная размерность: 
         # cand (W) + user (W) + (cand * user) (W) + abs(cand - user) (W) = 4 * W
-        input_dim = width * 4 + extra_dim
+        input_dim = width * 4
         
         self.mlp = nn.Sequential(
             nn.Linear(input_dim, width),
@@ -374,7 +355,7 @@ class InteractionScoringHead(nn.Module):
             nn.Linear(width, 1),
         )
 
-    def forward(self, out_user: torch.Tensor, out_cand: torch.Tensor, extra_feats: torch.Tensor = None) -> torch.Tensor:
+    def forward(self, out_user: torch.Tensor, out_cand: torch.Tensor) -> torch.Tensor:
         """
         out_user: [B, 1, width] - токен юзера после Self-Attention
         out_cand: [B, M, width] - токены кандидатов после Self-Attention
@@ -391,11 +372,9 @@ class InteractionScoringHead(nn.Module):
         inter_diff = torch.abs(u_expanded - out_cand)
         
         # Конкатенация всех 4 сигналов
-        tensors_to_cat = [out_cand, u_expanded, inter_mul, inter_diff]
-        if extra_feats is not None:
-            tensors_to_cat.append(extra_feats)
-            
-        final_rep = torch.cat(tensors_to_cat, dim=-1)   # [B, M, 4 * width + extra_dim]
+        final_rep = torch.cat([
+            out_cand, u_expanded, inter_mul, inter_diff,
+        ], dim=-1)   # [B, M, 4 * width]
         
         # Прогон через MLP и удаление последней размерности 1
         scores = self.mlp(final_rep).squeeze(-1) # [B, M]
@@ -438,12 +417,12 @@ class DINTransformerModel(nn.Module):
         self.weekday_emb = nn.Embedding(7, 4)
 
         # Extractors
-        self.match_extractor = MatchFeatureExtractor()
+        self.overlap_extractor = HardOverlapExtractor()
         
         # ==========================================
         # 1. ПОДГОТОВКА ПРИЗНАКОВ (FeatureEmbeddingBlock)
         # ==========================================
-        # Кандидаты: num(5) + match(6) + item_emb(128) + flags(2) + cat(8) = 143
+        # Кандидаты: num(5) + match(6) + item_emb(128) + flags(2) + cat(8) = 149
         self.cand_block = FeatureEmbeddingBlock(input_dim=149, width=width, use_dcn=True)
         
         # Юзер: user_emb(128) + flag(1) + hour(4) + weekday(4) = 137
@@ -480,8 +459,7 @@ class DINTransformerModel(nn.Module):
         # ==========================================
         # 5. ФИНАЛЬНЫЙ СКОРИНГ (InteractionScoringHead)
         # ==========================================
-        # self.overlap_extractor = HardOverlapExtractor()
-        self.scoring_head = InteractionScoringHead(width=width, extra_dim=0, dropout=dropout)
+        self.scoring_head = InteractionScoringHead(width=width, dropout=dropout)
 
     def _extract_time_features(self, timestamps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Превращает Unix timestamp в часы и дни недели (UTC)."""
@@ -515,13 +493,13 @@ class DINTransformerModel(nn.Module):
             features["candidate_embedding_present"],
             features["candidate_embedding_nonzero"]
         ], dim=-1).float()
-        match_feats = self.match_extractor(features, metadata)
+        overlap_feats = self.overlap_extractor(features, metadata) # [B, M, 6]
         cand_raw = torch.cat([
             num_feat,
-            match_feats,
             features["candidate_embedding"],
             c_flags,
-            self.cat_emb(features["candidate_category"])
+            self.cat_emb(features["candidate_category"]),
+            overlap_feats,
         ], dim=-1)
         
         # 1.2 Пользователь + Время
@@ -592,8 +570,7 @@ class DINTransformerModel(nn.Module):
         out_user = context[:, 0:1, :] # [B, 1, W]
         out_cand = context[:, 1:, :]  # [B, M, W]
         
-        # overlap_feats = self.overlap_extractor(features, metadata)
-        scores = self.scoring_head(out_user, out_cand, None) # [B, M]
+        scores = self.scoring_head(out_user, out_cand) # [B, M]
         
         return scores
     
