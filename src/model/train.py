@@ -122,7 +122,7 @@ if __name__ == '__main__':
     # criterion = FeedAveragedBCELoss(pos_weight=pos_weight)
     # criterion = FlattenedBCELoss()
     # criterion = ListNetLoss(temperature=2)
-    criterion = LambdaLoss()
+    criterion = LambdaLoss(temperature=2)
 
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()
