@@ -297,6 +297,63 @@ class HardOverlapExtractor(nn.Module):
         return overlap_features
 
 
+class MatchFeatureExtractor(nn.Module):
+    """
+    Явные пересечения кандидат <-> история.
+    Выход: [B, M, 6]:
+      0. cat_count_log1p   — log1p числа совпадений по категории
+      1. cat_rate          — доля совпадений по категории от |истории|
+      2. cat_recency       — 1/(pos+1) последнего (самого свежего) совпадения по категории
+      3. item_count_log1p  — log1p точных совпадений по item_id
+      4. item_rate         — доля точных совпадений
+      5. item_recency      — 1/(pos+1) последнего точного совпадения
+    Все фичи в ~[0, 1], паддинговые кандидаты занулены.
+    """
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, features: dict, metadata: dict) -> torch.Tensor:
+        assert "candidate_item_id" in metadata and "history_item_id" in metadata, \
+            "MatchFeatureExtractor требует metadata с item_id (без fallback!)"
+
+        B, M = features["candidate_mask"].shape
+        H = features["history_mask"].shape[1]
+        device = features["candidate_mask"].device
+
+        hist_mask = features["history_mask"].unsqueeze(1)              # [B, 1, H]
+        cand_mask_3 = features["candidate_mask"].unsqueeze(2)          # [B, M, 1]
+        cand_mask_f = features["candidate_mask"].unsqueeze(-1).float() # [B, M, 1]
+        hist_len = features["history_mask"].sum(1, keepdim=True).clamp(min=1.0)  # [B, 1]
+
+        pos = torch.arange(H, device=device, dtype=torch.float32)      # 0 = самая свежая
+
+        def match_stats(match: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            # match: [B, M, H] bool
+            count = match.sum(dim=2, dtype=torch.float32)              # [B, M]
+            rate = count / hist_len
+            # индекс самой свежей позиции с совпадением; H = "нет совпадений"
+            idx = torch.where(match, pos.expand_as(match), torch.full_like(match, H, dtype=torch.float32))
+            idx = idx.min(dim=2).values                                # [B, M]
+            recency = torch.where(idx < H, 1.0 / (idx + 1.0), torch.zeros_like(idx))
+            return torch.log1p(count), rate.squeeze(-1) if rate.dim() == 3 else rate, recency
+
+        # --- по категории (исключаем unknown/pad код 0 с обеих сторон) ---
+        cand_cat = features["candidate_category"].unsqueeze(2)         # [B, M, 1]
+        hist_cat = features["history_category"].unsqueeze(1)           # [B, 1, H]
+        cat_match = (cand_cat == hist_cat) & (cand_cat > 0) & hist_mask & cand_mask_3
+        cat_cnt_l, cat_rate, cat_rec = match_stats(cat_match)
+
+        # --- по item_id ---
+        cand_item = metadata["candidate_item_id"].unsqueeze(2)
+        hist_item = metadata["history_item_id"].unsqueeze(1)
+        item_match = (cand_item == hist_item) & hist_mask & cand_mask_3
+        item_cnt_l, item_rate, item_rec = match_stats(item_match)
+
+        out = torch.stack([cat_cnt_l, cat_rate, cat_rec,
+                           item_cnt_l, item_rate, item_rec], dim=-1)   # [B, M, 6]
+        return out * cand_mask_f   # паддинговые кандидаты -> строгий ноль
+
+
 class InteractionScoringHead(nn.Module):
     """
     Финальный слой скоринга (Siamese Interaction).
@@ -383,8 +440,8 @@ class DINTransformerModel(nn.Module):
         # ==========================================
         # 1. ПОДГОТОВКА ПРИЗНАКОВ (FeatureEmbeddingBlock)
         # ==========================================
-        # Кандидаты: num(5) + item_emb(128) + flags(2) + cat(8) = 143
-        self.cand_block = FeatureEmbeddingBlock(input_dim=143, width=width, use_dcn=True)
+        # Кандидаты: num(5) + match(6) + item_emb(128) + flags(2) + cat(8) = 143
+        self.cand_block = FeatureEmbeddingBlock(input_dim=149, width=width, use_dcn=True)
         
         # Юзер: user_emb(128) + flag(1) + hour(4) + weekday(4) = 137
         self.user_block = FeatureEmbeddingBlock(input_dim=137, width=width, use_dcn=True)
@@ -420,8 +477,8 @@ class DINTransformerModel(nn.Module):
         # ==========================================
         # 5. ФИНАЛЬНЫЙ СКОРИНГ (InteractionScoringHead)
         # ==========================================
-        self.overlap_extractor = HardOverlapExtractor()
-        self.scoring_head = InteractionScoringHead(width=width, extra_dim=4, dropout=dropout)
+        # self.overlap_extractor = HardOverlapExtractor()
+        self.scoring_head = InteractionScoringHead(width=width, extra_dim=0, dropout=dropout)
 
     def _extract_time_features(self, timestamps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Превращает Unix timestamp в часы и дни недели (UTC)."""
@@ -455,8 +512,10 @@ class DINTransformerModel(nn.Module):
             features["candidate_embedding_present"],
             features["candidate_embedding_nonzero"]
         ], dim=-1).float()
+        match_feats = self.match_extractor(features, metadata)
         cand_raw = torch.cat([
             num_feat,
+            match_feats,
             features["candidate_embedding"],
             c_flags,
             self.cat_emb(features["candidate_category"])
@@ -530,8 +589,8 @@ class DINTransformerModel(nn.Module):
         out_user = context[:, 0:1, :] # [B, 1, W]
         out_cand = context[:, 1:, :]  # [B, M, W]
         
-        overlap_feats = self.overlap_extractor(features, metadata)
-        scores = self.scoring_head(out_user, out_cand, overlap_feats) # [B, M]
+        # overlap_feats = self.overlap_extractor(features, metadata)
+        scores = self.scoring_head(out_user, out_cand, None) # [B, M]
         
         return scores
     
