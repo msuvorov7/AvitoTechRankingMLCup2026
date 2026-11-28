@@ -82,8 +82,8 @@ class ListwiseTransformerModel(nn.Module):
         self.category_emb = nn.Embedding(category_vocab_size, category_dim, padding_idx=54)
         
         self.hist_cat_emb = nn.Embedding(category_vocab_size, category_dim, padding_idx=54)
-        self.hist_type_emb = nn.Embedding(12, 4, padding_idx=0)
-        self.hist_source_emb = nn.Embedding(32, 4, padding_idx=0)
+        self.hist_type_emb = nn.Embedding(12, 4, padding_idx=11)
+        self.hist_source_emb = nn.Embedding(32, 4, padding_idx=31)
 
         # --- ПОЗИЦИИ ---
         # Позиционные эмбеддинги истории (recency): позиция 0 = самое свежее
