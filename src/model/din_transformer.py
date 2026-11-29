@@ -324,9 +324,14 @@ class HardOverlapExtractor(nn.Module):
         # ==========================================
         # 3. СБОРКА
         # ==========================================
+        # log1p: счётчик может достигать |истории| (до 256), сырой он доминирует
+        # в per-token LayerNorm'ах (dcn_norm, proj) и выдавливает остальные фичи.
+        cat_count_f = torch.log1p(cat_count)    # [B, M], диапазон ~[0, log1p(256)] ~ [0, 5.5]
+        item_count_f = torch.log1p(item_count)  # [B, M]
+
         overlap_features = torch.stack([
-            cat_count, cat_rate, cat_recency, 
-            item_count, item_rate, item_recency
+            cat_count_f, cat_rate, cat_recency, 
+            item_count_f, item_rate, item_recency
         ], dim=-1) # [B, M, 6]
         
         # Финальная зачистка на всякий случай (хотя valid_pairs уже отсекла паддинг)
