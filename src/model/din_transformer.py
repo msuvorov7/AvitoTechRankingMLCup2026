@@ -71,6 +71,7 @@ class FeatureEmbeddingBlock(nn.Module):
         if self.use_dcn:
             self.dcn_norm = nn.LayerNorm(input_dim)
             self.dcn = SequenceCrossLayer(in_dim=input_dim, num_layers=dcn_layers, rank=32)
+            self.dcn_out_norm = nn.LayerNorm(input_dim)
             self.dcn_proj = nn.Linear(input_dim, width)
             
             # Zero-Init: на старте обучения DCN-ветка выдает строгие нули.
@@ -88,7 +89,7 @@ class FeatureEmbeddingBlock(nn.Module):
         
         # 2. Обогащение через DCN (Residual)
         if self.use_dcn:
-            crossed = self.dcn(self.dcn_norm(features))
+            crossed = self.dcn_out_norm(self.dcn(self.dcn_norm(features)))
             out = out + self.dcn_proj(crossed)
             
         return out
