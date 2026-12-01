@@ -191,3 +191,19 @@ class MixedRankingLoss(nn.Module):
         # print(f"BCE: {loss_bce.item():.4f}, Rank: {loss_rank.item():.4f}")
         
         return self.alpha * loss_bce + (1.0 - self.alpha) * loss_rank
+
+
+class HybridLoss(nn.Module):
+    """alpha * FlattenedBCE + (1 - alpha) * ListNet.
+    BCE якорит масштаб скоров (конечный оптимум), ListNet добавляет listwise давление.
+    """
+    def __init__(self, alpha: float = 0.7, temperature: float = 2.0, smoothing: float = 0.1):
+        super().__init__()
+        self.alpha = alpha
+        self.bce = FlattenedBCELoss()
+        self.listnet = ListNetLoss(temperature=temperature, smoothing=smoothing)
+
+    def forward(self, scores, target, mask):
+        bce = self.bce(scores, target, mask)
+        ln = self.listnet(scores, target, mask)
+        return self.alpha * bce + (1.0 - self.alpha) * ln
