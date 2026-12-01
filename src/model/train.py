@@ -16,7 +16,7 @@ from src.model.listwise_transformer import ListwiseTransformerModel
 from src.model.din_transformer import DINTransformerModel
 from src.model.ropeformer import RopeFormerModel
 
-from src.model.loss import FeedAveragedBCELoss, FlattenedBCELoss, ListNetLoss, LambdaLoss
+from src.model.loss import FeedAveragedBCELoss, FlattenedBCELoss, ListNetLoss, LambdaLoss, HybridLoss
 
 
 logging.basicConfig(
@@ -122,7 +122,8 @@ if __name__ == '__main__':
     # criterion = FeedAveragedBCELoss(pos_weight=pos_weight)
     # criterion = FlattenedBCELoss()
     # criterion = ListNetLoss(temperature=2)
-    criterion = LambdaLoss(temperature=2)
+    # criterion = LambdaLoss(temperature=2)
+    criterion = HybridLoss()
 
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()
