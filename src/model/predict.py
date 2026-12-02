@@ -198,7 +198,7 @@ class SubmissionBuilder:
 def load_model(checkpoint: str) -> pl_lightning.LightningModule:
     baseline_model = DINTransformerModel()
     lightning_model = RankingLightningModule.load_from_checkpoint(
-        checkpoint, model=baseline_model, map_location="cuda"
+        checkpoint, model=baseline_model, map_location="cuda", weights_only=False,
     )
     lightning_model.eval()
     return lightning_model
