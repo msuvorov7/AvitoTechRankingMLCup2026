@@ -16,6 +16,7 @@ class RankingLightningModule(pl_lightning.LightningModule):
         criterion: nn.Module,
         learning_rate: float = 1e-3,
         weight_decay: float = 1e-4,
+        total_steps: float = None,
     ):
         super().__init__()
         self.save_hyperparameters(ignore=["model"])
@@ -23,6 +24,7 @@ class RankingLightningModule(pl_lightning.LightningModule):
         self.model = model
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
+        self.total_steps = total_steps
         self.loss_fn = criterion
         
         # Предполагаем, что FeedNDCGMetric - это класс, унаследованный от torchmetrics.Metric
@@ -137,6 +139,13 @@ class RankingLightningModule(pl_lightning.LightningModule):
             # Бесконечное затухание (1 / sqrt(step))
             return (warmup_steps ** 0.5) / (current_step ** 0.5)
 
-        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+        if self.hparams.total_steps is None:
+            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+        else:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, 
+                T_max=self.hparams.total_steps,
+                eta_min=1e-5
+            )
 
         return [optimizer], [{'scheduler': scheduler, 'interval': 'step', 'frequency': 1}]
