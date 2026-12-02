@@ -93,13 +93,16 @@ class RankingLightningModule(pl_lightning.LightningModule):
         metadata = batch["metadata"]
         scores = self(features, metadata)
 
-        return {
+        out = {
             "scores": scores,
             "candidate_mask": features["candidate_mask"],
             "feed_id": batch["metadata"]["feed_id"],
             "candidate_length": batch["metadata"]["candidate_length"],
             "candidate_item_id": batch["metadata"]["candidate_item_id"],
         }
+        if "target" in batch:          # есть только на val — для авто-подписи метрикой
+            out["target"] = batch["target"]
+        return out
 
     def on_before_optimizer_step(self, optimizer):
         norm_order = 2.0
