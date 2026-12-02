@@ -110,10 +110,12 @@ class HistoryEncoderBlock(nn.Module):
         max_hist_len: int = 256, 
         num_heads: int = 8, 
         layers: int = 0, # По умолчанию 0, если мы не хотим утяжелять модель
-        dropout: float = 0.1
+        dropout: float = 0.1,
+        hist_dropout: float = 0.0,
     ):
         super().__init__()
         self.width = width
+        self.hist_dropout = hist_dropout
         
         # 1. Токен пустой истории (будет стоять на позиции 0)
         self.empty_hist_token = nn.Parameter(torch.randn(1, 1, width) * 0.02)
@@ -146,6 +148,11 @@ class HistoryEncoderBlock(nn.Module):
         """
         B, H, _ = hist_tokens.shape
         device = hist_tokens.device
+
+        # 0. History dropout (только train)
+        if self.training and self.hist_dropout > 0:
+            keep = torch.rand(B, H, device=device) < (1.0 - self.hist_dropout)
+            hist_mask = hist_mask & keep
 
         # 1. Добавляем токен [EMPTY_HIST] в начало каждой истории
         # [1, 1, width] -> [B, 1, width]
@@ -408,6 +415,7 @@ class DINTransformerModel(nn.Module):
         cand_layers: int = 4,  # 3 слоя Self-Attention для ленты
         num_heads: int = 8,
         dropout: float = 0.1,
+        hist_dropout: float = 0.1,
     ):
         super().__init__()
         
@@ -441,7 +449,7 @@ class DINTransformerModel(nn.Module):
         # 2. ОБРАБОТКА ИСТОРИИ (HistoryEncoderBlock)
         # ==========================================
         self.hist_encoder = HistoryEncoderBlock(
-            width=width, num_heads=num_heads, layers=hist_layers, dropout=dropout
+            width=width, num_heads=num_heads, layers=hist_layers, dropout=dropout, hist_dropout=hist_dropout,
         )
         
         # ==========================================
