@@ -95,6 +95,126 @@ class FeatureEmbeddingBlock(nn.Module):
         return out
 
 
+class FeedForwardModule(nn.Module):
+    """Macaron-FFN оригинального Conformer: Swish вместо GELU, Dropout на обоих Linear."""
+    def __init__(self, width: int, expand: int = 2, dropout: float = 0.1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(width, width * expand),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(width * expand, width),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class ConformerConvModule(nn.Module):
+    """
+    Conv-модуль Conformer (Pointwise -> GLU -> DepthwiseConv -> GroupNorm -> Swish -> Pointwise).
+
+    Отличия от оригинальной статьи:
+    - GroupNorm(1, width) вместо BatchNorm1d: BN считает статистики по всему тензору
+      вместе с паддингом и имеет train/eval разрыв (running stats), что мешает
+      парити-тестам PyTorch vs ONNX. GN(1, C) на [B, C, L] нормирует (каналы + позицию)
+      на каждый сэмпл — осмысленно для выхода depthwise conv.
+    - Zero-init pw2: ConvModule на старте = identity (в духе zero-init DCN-ветки).
+    """
+    def __init__(self, width: int, kernel: int = 15, dropout: float = 0.1):
+        super().__init__()
+        assert kernel % 2 == 1, "нечетный kernel нужен для 'same'-паддинга без обрезки"
+        self.norm = nn.LayerNorm(width)
+        self.pw1 = nn.Linear(width, 2 * width)          # 2W -> GLU
+        self.dw = nn.Conv1d(width, width, kernel, padding=kernel // 2, groups=width)
+        self.group_norm = nn.GroupNorm(1, width)
+        self.pw2 = nn.Linear(width, width)
+        self.dropout = nn.Dropout(dropout)
+
+        nn.init.xavier_normal_(self.dw.weight)
+        nn.init.zeros_(self.dw.bias)
+        nn.init.zeros_(self.pw2.weight)                 # старт = identity
+        nn.init.zeros_(self.pw2.bias)
+
+    def forward(self, x: torch.Tensor, real_mask: torch.Tensor) -> torch.Tensor:
+        # x: [B, L, W], real_mask: [B, L] (True = реал)
+        m = real_mask.unsqueeze(-1).to(x.dtype)          # [B, L, 1]
+
+        h = self.norm(x) * m
+        a, b = self.pw1(h).chunk(2, dim=-1)              # GLU-гейтинг
+        h = (a * torch.sigmoid(b)).transpose(1, 2) * m.transpose(1, 2)  # [B, W, L]
+
+        h = self.dw(h)
+        h = F.silu(self.group_norm(h)) * m.transpose(1, 2)
+
+        h = self.dropout(self.pw2(h.transpose(1, 2)))    # [B, L, W]
+        return x + h                                     # residual; паддинг занулен через m до residual
+
+
+class ConformerBlock(nn.Module):
+    """
+    Один блок Conformer (Macaron-структура):
+        x = x + 0.5 * FFN1(LN(x))
+        x = x + MHSA(LN(x))
+        x = ConvModule(LN(x))
+        x = x + 0.5 * FFN2(LN(x))
+        x = LN(x)
+
+    Контракт маски совпадает с nn.TransformerEncoder: на вход pad_mask,
+    где True = паддинг (семантика src_key_padding_mask).
+    """
+    def __init__(
+        self,
+        width: int,
+        num_heads: int,
+        ffn_expand: int = 2,
+        conv_kernel: int = 15,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        # 1. FFN (нижний, half-residual)
+        self.ffn1_norm = nn.LayerNorm(width)
+        self.ffn1 = FeedForwardModule(width, ffn_expand, dropout)
+
+        # 2. Multi-Head Self-Attention
+        self.attn_norm = nn.LayerNorm(width)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=width, num_heads=num_heads, dropout=dropout, batch_first=True
+        )
+
+        # 3. Conv-модуль
+        self.conv = ConformerConvModule(width, conv_kernel, dropout)
+
+        # 4. FFN (верхний, half-residual)
+        self.ffn2_norm = nn.LayerNorm(width)
+        self.ffn2 = FeedForwardModule(width, ffn_expand, dropout)
+
+        self.out_norm = nn.LayerNorm(width)
+
+    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+        """
+        x: [B, L, W]
+        pad_mask: [B, L], True = паддинг — ТОТ ЖЕ контракт, что src_key_padding_mask
+                  у nn.TransformerEncoder. Внутри инвертируется один раз для ConvModule.
+        """
+        # 1. FFN (Macaron: половина residual'а до attention)
+        x = x + 0.5 * self.ffn1(self.ffn1_norm(x))
+
+        # 2. MHSA: key_padding_mask с тем же True = pad, что и у TransformerEncoder
+        h = self.attn_norm(x)
+        attn_out, _ = self.attn(h, h, h, key_padding_mask=pad_mask, need_weights=False)
+        x = x + attn_out
+
+        # 3. Conv-модуль (инверсия маски: он работает с real-маской)
+        x = self.conv(x, ~pad_mask)
+
+        # 4. FFN (Macaron: вторая половина residual'а)
+        x = x + 0.5 * self.ffn2(self.ffn2_norm(x))
+
+        return self.out_norm(x)
+
+
 class HistoryEncoderBlock(nn.Module):
     """
     Блок обработки истории пользователя.
@@ -112,10 +232,12 @@ class HistoryEncoderBlock(nn.Module):
         layers: int = 0, # По умолчанию 0, если мы не хотим утяжелять модель
         dropout: float = 0.1,
         hist_dropout: float = 0.0,
+        encoder_type: str = "attention",  # "attention" | "conformer",
     ):
         super().__init__()
         self.width = width
         self.hist_dropout = hist_dropout
+        self.encoder_type = encoder_type
         
         # 1. Токен пустой истории (будет стоять на позиции 0)
         self.empty_hist_token = nn.Parameter(torch.randn(1, 1, width) * 0.02)
@@ -127,15 +249,23 @@ class HistoryEncoderBlock(nn.Module):
         # 3. Опциональный Self-Attention для истории
         self.use_encoder = layers > 0
         if self.use_encoder:
-            layer = nn.TransformerEncoderLayer(
-                d_model=width,
-                nhead=num_heads,
-                dim_feedforward=2 * width, 
-                dropout=dropout,
-                batch_first=True,
-                norm_first=True,
-            )
-            self.encoder = nn.TransformerEncoder(layer, num_layers=layers)
+            if encoder_type == "attention":
+                layer = nn.TransformerEncoderLayer(
+                    d_model=width,
+                    nhead=num_heads,
+                    dim_feedforward=2 * width,
+                    dropout=dropout,
+                    batch_first=True,
+                    norm_first=True,
+                )
+                self.encoder = nn.TransformerEncoder(layer, num_layers=layers)
+            elif encoder_type == "conformer":
+                self.encoder = nn.ModuleList([
+                    ConformerBlock(width=width, num_heads=num_heads, dropout=dropout)
+                    for _ in range(layers)
+                ])
+            else:
+                raise ValueError(f"Unknown encoder_type: {encoder_type!r}")
 
     def forward(self, hist_tokens: torch.Tensor, hist_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -181,7 +311,17 @@ class HistoryEncoderBlock(nn.Module):
 
         # 4. Прогоняем через Self-Attention (если включено)
         if self.use_encoder:
-            hist_tokens_ext = self.encoder(hist_tokens_ext, src_key_padding_mask=extended_pad_mask)
+            # extended_pad_mask: [B, 1+H], True = паддинг.
+            # Оба энкодера получают ОДНУ И ТУ ЖЕ маску с одним контрактом:
+            #   - nn.TransformerEncoder: src_key_padding_mask, True = pad
+            #   - ConformerBlock: pad_mask, True = pad (инверсия для ConvModule внутри блока)
+            if self.encoder_type == "conformer":
+                for block in self.encoder:
+                    hist_tokens_ext = block(hist_tokens_ext, extended_pad_mask)
+            else:
+                hist_tokens_ext = self.encoder(
+                    hist_tokens_ext, src_key_padding_mask=extended_pad_mask
+                )
 
         return hist_tokens_ext, extended_pad_mask
 
