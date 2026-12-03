@@ -135,7 +135,7 @@ if __name__ == '__main__':
         model=baseline_model,
         criterion=criterion,
         learning_rate=5e-4,
-        weight_decay=1e-2,
+        weight_decay=1e-3,
         total_steps=int(3_152_000 / args.batch_size / args.acc_batch) * args.epochs,
     )
 
