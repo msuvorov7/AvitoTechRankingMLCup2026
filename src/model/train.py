@@ -123,7 +123,7 @@ if __name__ == '__main__':
     # criterion = FlattenedBCELoss()
     # criterion = ListNetLoss(temperature=2)
     # criterion = LambdaLoss(temperature=2)
-    criterion = HybridLoss()
+    criterion = HybridLoss(listwise='lambda')
 
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()

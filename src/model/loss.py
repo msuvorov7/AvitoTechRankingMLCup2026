@@ -193,17 +193,53 @@ class MixedRankingLoss(nn.Module):
         return self.alpha * loss_bce + (1.0 - self.alpha) * loss_rank
 
 
+# class HybridLoss(nn.Module):
+#     """alpha * FlattenedBCE + (1 - alpha) * ListNet.
+#     BCE якорит масштаб скоров (конечный оптимум), ListNet добавляет listwise давление.
+#     """
+#     def __init__(self, alpha: float = 0.7, temperature: float = 2.0, smoothing: float = 0.1):
+#         super().__init__()
+#         self.alpha = alpha
+#         self.bce = FlattenedBCELoss()
+#         self.listnet = ListNetLoss(temperature=temperature, smoothing=smoothing)
+
+#     def forward(self, scores, target, mask):
+#         bce = self.bce(scores, target, mask)
+#         ln = self.listnet(scores, target, mask)
+#         return self.alpha * bce + (1.0 - self.alpha) * ln
+
+
 class HybridLoss(nn.Module):
-    """alpha * FlattenedBCE + (1 - alpha) * ListNet.
-    BCE якорит масштаб скоров (конечный оптимум), ListNet добавляет listwise давление.
     """
-    def __init__(self, alpha: float = 0.7, temperature: float = 2.0, smoothing: float = 0.1):
+    alpha * FlattenedBCE + listwise_weight * (1 - alpha) * listwise_loss.
+
+    listwise_weight управляется извне (annealing): 1.0 в начале обучения,
+    затухание к w_min в конце. BCE-якорь остаётся постоянным — конечный оптимум.
+    """
+    def __init__(
+        self,
+        alpha: float = 0.7,
+        listwise: str = "listnet",          # "listnet" | "lambda"
+        temperature: float = 2.0,
+        smoothing: float = 0.1,
+        listwise_weight: float = 1.0,
+    ):
         super().__init__()
         self.alpha = alpha
+        self.listwise_weight = listwise_weight
         self.bce = FlattenedBCELoss()
-        self.listnet = ListNetLoss(temperature=temperature, smoothing=smoothing)
+        if listwise == "listnet":
+            self.listwise_fn = ListNetLoss(temperature=temperature, smoothing=smoothing)
+        elif listwise == "lambda":
+            # lambda не имеет smoothing; стабилизация только через якорь и затухание
+            self.listwise_fn = LambdaLoss(temperature=temperature)
+        else:
+            raise ValueError(listwise)
 
-    def forward(self, scores, target, mask):
-        bce = self.bce(scores, target, mask)
-        ln = self.listnet(scores, target, mask)
-        return self.alpha * bce + (1.0 - self.alpha) * ln
+    def forward(self, scores, target, candidate_mask):
+        bce = self.bce(scores, target, candidate_mask)
+        lw = self.listwise_fn(scores, target, candidate_mask)
+        # компоненты — для логирования извне (тензоры, чтобы grad-граф не рвался)
+        self.last_bce = bce.detach()
+        self.last_listwise = lw.detach()
+        return self.alpha * bce + self.listwise_weight * (1.0 - self.alpha) * lw
