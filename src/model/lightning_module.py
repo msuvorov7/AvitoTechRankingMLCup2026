@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 
@@ -16,7 +18,10 @@ class RankingLightningModule(pl_lightning.LightningModule):
         criterion: nn.Module,
         learning_rate: float = 1e-3,
         weight_decay: float = 1e-4,
-        total_steps: float = None,
+        total_steps: int = None,
+        anneal_start_frac: float = 0.3,  # до 30% обучения listwise на полную
+        w_min: float = 0.2,              # до чего затухаем
+        anneal: str = "cosine",          # "cosine" | "linear"
     ):
         super().__init__()
         self.save_hyperparameters(ignore=["model"])
@@ -26,6 +31,10 @@ class RankingLightningModule(pl_lightning.LightningModule):
         self.weight_decay = weight_decay
         self.total_steps = total_steps
         self.loss_fn = criterion
+
+        self.anneal_start_frac = anneal_start_frac
+        self.w_min = w_min
+        self.anneal = anneal
         
         # Предполагаем, что FeedNDCGMetric - это класс, унаследованный от torchmetrics.Metric
         # Инициализируем три метрики для валидации
@@ -35,6 +44,16 @@ class RankingLightningModule(pl_lightning.LightningModule):
         
         # Для трейна обычно достаточно считать только полный NDCG, чтобы не тормозить обучение
         self.train_ndcg = FeedNDCGMetric(cutoff=None)
+
+    def _listwise_weight(self) -> float:
+        p = self.global_step / self.total_steps
+        if p <= self.anneal_start_frac:
+            return 1.0
+        t = (p - self.anneal_start_frac) / max(1e-8, 1.0 - self.anneal_start_frac)
+        t = min(t, 1.0)
+        if self.anneal == "cosine":
+            return self.w_min + (1.0 - self.w_min) * 0.5 * (1.0 + math.cos(math.pi * t))
+        return self.w_min + (1.0 - self.w_min) * (1.0 - t)   # linear
 
     def forward(self, features: dict[str, torch.Tensor], metadata: dict[str, torch.Tensor] = None) -> torch.Tensor:
         return self.model(features, metadata)
@@ -49,7 +68,16 @@ class RankingLightningModule(pl_lightning.LightningModule):
 
         target, candidate_mask = self._get_batch_target(batch)
 
+        # annealing применяется только если лосс поддерживает (HybridLoss)
+        if hasattr(self.loss_fn, "listwise_weight"):
+            w = self._listwise_weight()
+            self.loss_fn.listwise_weight = w
+            self.log("listwise_weight", w, on_step=True, on_epoch=False, prog_bar=True)
+
         loss = self.loss_fn(scores, target, candidate_mask)
+        if hasattr(self.loss_fn, "last_bce"):
+            self.log("loss_bce", self.loss_fn.last_bce, on_step=True, on_epoch=True)
+            self.log("loss_listwise", self.loss_fn.last_listwise, on_step=True, on_epoch=True)
 
         # --- 1. Размах скоров: маркер механизма роста норм (logit-дрейф) ---
         self.log(
