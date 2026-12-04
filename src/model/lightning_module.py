@@ -55,8 +55,8 @@ class RankingLightningModule(pl_lightning.LightningModule):
             return self.w_min + (1.0 - self.w_min) * 0.5 * (1.0 + math.cos(math.pi * t))
         return self.w_min + (1.0 - self.w_min) * (1.0 - t)   # linear
 
-    def forward(self, features: dict[str, torch.Tensor], metadata: dict[str, torch.Tensor] = None) -> torch.Tensor:
-        return self.model(features, metadata)
+    def forward(self, features: dict[str, torch.Tensor], metadata: dict[str, torch.Tensor] = None, return_aux: bool = False) -> torch.Tensor:
+        return self.model(features, metadata, return_aux)
 
     def _get_batch_target(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         return batch["target"], batch["features"]["candidate_mask"]
