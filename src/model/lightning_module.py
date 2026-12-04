@@ -64,7 +64,7 @@ class RankingLightningModule(pl_lightning.LightningModule):
     def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
         features = batch["features"]
         metadata = batch["metadata"]
-        scores = self(features, metadata)
+        scores, aux = self(features, metadata, return_aux=True)
 
         target, candidate_mask = self._get_batch_target(batch)
 
@@ -75,6 +75,8 @@ class RankingLightningModule(pl_lightning.LightningModule):
             self.log("listwise_weight", w, on_step=True, on_epoch=False, prog_bar=True)
 
         loss = self.loss_fn(scores, target, candidate_mask)
+        loss = loss + 0.01 * aux["diversity_loss"]
+
         if hasattr(self.loss_fn, "last_bce"):
             self.log("loss_bce", self.loss_fn.last_bce, on_step=True, on_epoch=True)
             self.log("loss_listwise", self.loss_fn.last_listwise, on_step=True, on_epoch=True)
@@ -91,6 +93,8 @@ class RankingLightningModule(pl_lightning.LightningModule):
             on_step=False, on_epoch=True, reduce_fx="mean",
         )
 
+        self.log("train_diversity_loss", aux["diversity_loss"], prog_bar=False, on_step=True, on_epoch=True)
+
         # Логируем Loss
         self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True, batch_size=features["candidate_mask"].shape[0])
         
@@ -103,10 +107,11 @@ class RankingLightningModule(pl_lightning.LightningModule):
     def validation_step(self, batch: dict, batch_idx: int) -> None:
         features = batch["features"]
         metadata = batch["metadata"]
-        scores = self(features, metadata)
+        scores, aux = self(features, metadata, return_aux=True)
         target, candidate_mask = self._get_batch_target(batch)
 
         loss = self.loss_fn(scores, target, candidate_mask)
+        self.log("val_diversity_loss", aux["diversity_loss"], prog_bar=False, on_step=True, on_epoch=True)
         self.log("val_loss", loss, on_step=False, on_epoch=True, prog_bar=True, batch_size=features["candidate_mask"].shape[0])
 
         # Обновляем все три метрики. Lightning сам всё посчитает и сбросит в конце эпохи
