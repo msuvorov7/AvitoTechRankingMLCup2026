@@ -198,21 +198,24 @@ class ConformerBlock(nn.Module):
         pad_mask: [B, L], True = паддинг — ТОТ ЖЕ контракт, что src_key_padding_mask
                   у nn.TransformerEncoder. Внутри инвертируется один раз для ConvModule.
         """
+        real = ~pad_mask
+        m = real.unsqueeze(-1).to(x.dtype)
+
         # 1. FFN (Macaron: половина residual'а до attention)
-        x = x + 0.5 * self.ffn1(self.ffn1_norm(x))
+        x = x + 0.5 * self.ffn1(self.ffn1_norm(x)) * m
 
         # 2. MHSA: key_padding_mask с тем же True = pad, что и у TransformerEncoder
         h = self.attn_norm(x)
         attn_out, _ = self.attn(h, h, h, key_padding_mask=pad_mask, need_weights=False)
-        x = x + attn_out
+        x = (x + attn_out) * m
 
         # 3. Conv-модуль (инверсия маски: он работает с real-маской)
-        x = self.conv(x, ~pad_mask)
+        x = self.conv(x, real)
 
         # 4. FFN (Macaron: вторая половина residual'а)
-        x = x + 0.5 * self.ffn2(self.ffn2_norm(x))
+        x = (x + 0.5 * self.ffn2(self.ffn2_norm(x))) * m
 
-        return self.out_norm(x)
+        return self.out_norm(x) * m
 
 
 class HistoryEncoderBlock(nn.Module):
