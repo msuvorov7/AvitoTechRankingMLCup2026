@@ -138,6 +138,7 @@ if __name__ == '__main__':
         learning_rate=5e-4,
         weight_decay=1e-3,
         total_steps=int(3_152_000 / args.batch_size / args.acc_batch) * args.epochs,
+        anneal_start_frac=100,
     )
 
     trainer.fit(
