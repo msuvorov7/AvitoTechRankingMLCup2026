@@ -243,3 +243,50 @@ class HybridLoss(nn.Module):
         self.last_bce = bce.detach()
         self.last_listwise = lw.detach()
         return self.alpha * bce + self.listwise_weight * (1.0 - self.alpha) * lw
+
+
+class UltimateRankingLoss(nn.Module):
+    """
+    Симбиоз ListNet (listwise, KL-форма) и LambdaLoss (pairwise, ΔNDCG-взвешенный).
+    Без pointwise BCE: чистый listwise+pairwise член ансамбля, декоррелированный
+    с BCE-семейством (члены 1-3).
+
+    Контракт: scores, target: [B, M]; mask: [B, M], True = валидный кандидат.
+    Маскирование, исключение лент без позитивов и нормировка — внутри компонентов.
+    """
+    def __init__(
+        self,
+        alpha_listnet: float = 0.5,        # вес ListNet; (1 - alpha) уходит в Lambda
+        # --- ListNet ---
+        temp_listnet: float = 2.0,         # дефолт вашего ListNetLoss
+        smoothing: float = 0.1,
+        # --- Lambda ---
+        temp_lambda: float = 1.0,
+        normalize_lambda: str = "pairs",   # "pairs" | "sum" | "none"
+        # --- якорь ---
+        l2_weight: float = 0.0,            # включать только при видимом дрейфе логитов
+    ):
+        super().__init__()
+        self.alpha = alpha_listnet
+        self.l2_weight = l2_weight
+        self.listnet = ListNetLoss(temperature=temp_listnet, smoothing=smoothing)
+        self.lambdaloss = LambdaLoss(temperature=temp_lambda, normalize=normalize_lambda)
+
+    def forward(
+        self,
+        scores: torch.Tensor,
+        target: torch.Tensor,
+        mask: torch.Tensor,
+        return_components: bool = False,   # для дебага баланса градиентов
+    ):
+        loss_listnet = self.listnet(scores, target, mask)
+        loss_lambda = self.lambdaloss(scores, target, mask)
+
+        total = self.alpha * loss_listnet + (1.0 - self.alpha) * loss_lambda
+
+        if self.l2_weight > 0:
+            total = total + self.l2_weight * (scores[mask] ** 2).mean()
+
+        if return_components:
+            return total, {"listnet": loss_listnet.detach(), "lambda": loss_lambda.detach()}
+        return total
