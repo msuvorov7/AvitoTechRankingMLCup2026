@@ -491,17 +491,53 @@ class HardOverlapExtractor(nn.Module):
         return overlap_features
 
 
+class MultiInterestExtractor(nn.Module):
+    """
+    K обучаемых запросов читают историю -> матрица интересов [B, K, W].
+    MIND/ComiRec-стиль, но для реранка: капсульный роутинг не нужен,
+    т.к. кандидаты фиксированы — достаточно attention-pooling'а.
+    """
+    def __init__(self, width: int, num_interests: int = 4, num_heads: int = 4, dropout: float = 0.1):
+        super().__init__()
+        self.num_interests = num_interests
+        self.queries = nn.Parameter(torch.randn(1, num_interests, width) * 0.02)
+        self.attn = nn.MultiheadAttention(width, num_heads, dropout=dropout, batch_first=True)
+        self.norm_q = nn.LayerNorm(width)
+        self.norm_kv = nn.LayerNorm(width)
+
+    def forward(self, hist_tokens_ext: torch.Tensor, hist_pad_mask_ext: torch.Tensor):
+        """
+        hist_tokens_ext: [B, 1+H, W], hist_pad_mask_ext: [B, 1+H] (True = pad)
+        Возвращает:
+        - interests: [B, K, W]
+        - assignment: [B, K, 1+H] — софт-распределение истории по интересам (для diversity loss / дебага)
+        """
+        B = hist_tokens_ext.shape[0]
+        q = self.norm_q(self.queries.expand(B, -1, -1))
+        kv = self.norm_kv(hist_tokens_ext)
+
+        interests, assignment = self.attn(
+            q, kv, kv,
+            key_padding_mask=hist_pad_mask_ext,   # тот же контракт: True = pad
+            need_weights=True,                    # здесь веса нужны
+            average_attn_weights=False,
+        )
+        # assignment: [B, K*num_heads, 1+H] -> усредняем по головам
+        assignment = assignment.view(B, self.num_interests, -1, hist_tokens_ext.shape[1]).mean(dim=2)
+        return interests, assignment
+
+
 class InteractionScoringHead(nn.Module):
     """
     Финальный слой скоринга (Siamese Interaction).
     Явно перемножает и вычитает обновленные токены пользователя и кандидатов.
     """
-    def __init__(self, width: int, dropout: float = 0.1):
+    def __init__(self, width: int, dropout: float = 0.1, extra_dim: int = 0):
         super().__init__()
         
         # Входная размерность: 
         # cand (W) + user (W) + (cand * user) (W) + abs(cand - user) (W) = 4 * W
-        input_dim = width * 4
+        input_dim = width * 4 + extra_dim
         
         self.mlp = nn.Sequential(
             nn.Linear(input_dim, width),
@@ -511,7 +547,7 @@ class InteractionScoringHead(nn.Module):
             nn.Linear(width, 1),
         )
 
-    def forward(self, out_user: torch.Tensor, out_cand: torch.Tensor) -> torch.Tensor:
+    def forward(self, out_user: torch.Tensor, out_cand: torch.Tensor, extra_feats: torch.Tensor = None) -> torch.Tensor:
         """
         out_user: [B, 1, width] - токен юзера после Self-Attention
         out_cand: [B, M, width] - токены кандидатов после Self-Attention
@@ -528,9 +564,13 @@ class InteractionScoringHead(nn.Module):
         inter_diff = torch.abs(u_expanded - out_cand)
         
         # Конкатенация всех 4 сигналов
-        final_rep = torch.cat([
+        parts = [
             out_cand, u_expanded, inter_mul, inter_diff,
-        ], dim=-1)   # [B, M, 4 * width]
+        ]
+        if extra_feats is not None:
+            parts.append(extra_feats)
+
+        final_rep = torch.cat(parts, dim=-1)     # [B, M, 4 * width + extra_dim]
         
         # Прогон через MLP и удаление последней размерности 1
         scores = self.mlp(final_rep).squeeze(-1) # [B, M]
@@ -561,6 +601,7 @@ class DINTransformerModel(nn.Module):
         hist_dropout: float = 0.1,
     ):
         super().__init__()
+        self.width = width
         
         # ==========================================
         # 0. СЛОВАРИ ЭМБЕДДИНГОВ
@@ -575,6 +616,12 @@ class DINTransformerModel(nn.Module):
 
         # Extractors
         self.overlap_extractor = HardOverlapExtractor()
+        self.interest_extractor = MultiInterestExtractor(
+            width=width, num_interests=4, num_heads=4, dropout=dropout,
+        )
+        # Zero-init гейт: фичи стартуют нулями -> старт модели == текущий бейзлайн.
+        # Модель сама решит, насколько доверять мультитематическому сигналу.
+        self.interest_gate = nn.Parameter(torch.zeros(1))
         
         # ==========================================
         # 1. ПОДГОТОВКА ПРИЗНАКОВ (FeatureEmbeddingBlock)
@@ -630,7 +677,7 @@ class DINTransformerModel(nn.Module):
         
         return hours.long(), days.long()
 
-    def forward(self, features: dict[str, torch.Tensor], metadata: dict[str, torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, features: dict[str, torch.Tensor], metadata: dict[str, torch.Tensor] = None, return_aux: bool = False) -> torch.Tensor:
         B, M = features["candidate_mask"].shape
         device = features["candidate_mask"].device
 
@@ -726,8 +773,27 @@ class DINTransformerModel(nn.Module):
         # ==========================================
         out_user = context[:, 0:1, :] # [B, 1, W]
         out_cand = context[:, 1:, :]  # [B, M, W]
+
+        # ===== MULTI-INTEREST (Level 1) =====
+        interests, _ = self.interest_extractor(hist_tokens_ext, hist_pad_mask_ext)  # [B, K, W]
+
+        cand_n = F.normalize(out_cand, dim=-1)
+        int_n = F.normalize(interests, dim=-1)
+        sim = torch.einsum('bmk,bnk->bmn', cand_n, int_n) / (self.width ** 0.5)  # [B, M, K]
+
+        extra = torch.stack([
+            sim.max(dim=2).values,               # max-выбор грани: [B, M]
+            (sim.softmax(dim=2) * sim).sum(dim=2)  # мягкая агрегация: [B, M]
+        ], dim=-1) * self.interest_gate          # [B, M, 2]
         
-        scores = self.scoring_head(out_user, out_cand) # [B, M]
+        scores = self.scoring_head(out_user, out_cand, extra) # [B, M]
+
+        if return_aux:
+            # Diversity loss прямо из векторов интересов (assignment не нужен)
+            pairwise = torch.einsum('bkw,bnw->bkn', int_n, int_n)   # [B, K, K]
+            K = pairwise.shape[1]
+            off_diag = pairwise - torch.eye(K, device=pairwise.device) * 2.0
+            diversity_loss = off_diag.abs().sum(dim=(1, 2)) / (K * (K - 1))
+            return scores, {"diversity_loss": diversity_loss.mean()}
         
         return scores
-    
