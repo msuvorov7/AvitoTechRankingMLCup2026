@@ -15,6 +15,7 @@ from src.model.ranking_transformer import RankingTransformerModel
 from src.model.listwise_transformer import ListwiseTransformerModel
 from src.model.din_transformer import DINTransformerModel
 from src.model.ropeformer import RopeFormerModel
+from src.model.dssm_conv import DSSMConvModel
 
 from src.model.loss import FeedAveragedBCELoss, FlattenedBCELoss, ListNetLoss, LambdaLoss, HybridLoss, UltimateRankingLoss
 
@@ -123,14 +124,15 @@ if __name__ == '__main__':
     # criterion = FlattenedBCELoss()
     # criterion = ListNetLoss(temperature=2)
     # criterion = LambdaLoss(temperature=2)
-    # criterion = HybridLoss(listwise='lambda')
-    criterion = UltimateRankingLoss()
+    criterion = HybridLoss(listwise='lambda')
+    # criterion = UltimateRankingLoss()
 
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()
     # baseline_model = ListwiseTransformerModel()
     # baseline_model = RopeFormerModel()
-    baseline_model = DINTransformerModel()
+    # baseline_model = DINTransformerModel()
+    baseline_model = DSSMConvModel()
 
     lightning_model = RankingLightningModule(
         model=baseline_model,

@@ -82,18 +82,18 @@ class RankingLightningModule(pl_lightning.LightningModule):
             self.log("loss_listwise", self.loss_fn.last_listwise, on_step=True, on_epoch=True)
 
         # --- 1. Размах скоров: маркер механизма роста норм (logit-дрейф) ---
-        self.log(
-            "score_spread", (scores.max(1).values - scores.min(1).values).mean().detach(),
-            on_step=True, on_epoch=True, reduce_fx="mean",
-        )
+        # self.log(
+        #     "score_spread", (scores.max(1).values - scores.min(1).values).mean().detach(),
+        #     on_step=True, on_epoch=True, reduce_fx="mean",
+        # )
 
         # --- 2. Весовой дрейф головы: оптимум listwise уводит её в бесконечность ---
-        self.log(
-            "head_wnorm", self.model.scoring_head.mlp[0].weight.norm().detach(),
-            on_step=False, on_epoch=True, reduce_fx="mean",
-        )
+        # self.log(
+        #     "head_wnorm", self.model.scoring_head.mlp[0].weight.norm().detach(),
+        #     on_step=False, on_epoch=True, reduce_fx="mean",
+        # )
 
-        self.log("train_diversity_loss", aux["diversity_loss"], prog_bar=False, on_step=True, on_epoch=True)
+        # self.log("train_diversity_loss", aux["diversity_loss"], prog_bar=False, on_step=True, on_epoch=True)
 
         # Логируем Loss
         self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True, batch_size=features["candidate_mask"].shape[0])
