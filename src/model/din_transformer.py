@@ -639,7 +639,7 @@ class DINTransformerModel(nn.Module):
         # 2. ОБРАБОТКА ИСТОРИИ (HistoryEncoderBlock)
         # ==========================================
         self.hist_encoder = HistoryEncoderBlock(
-            width=width, num_heads=num_heads, layers=hist_layers, dropout=dropout, hist_dropout=hist_dropout,
+            width=width, num_heads=num_heads, layers=hist_layers, dropout=dropout, hist_dropout=hist_dropout, encoder_type='conformer',
         )
         
         # ==========================================
