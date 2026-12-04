@@ -663,7 +663,7 @@ class DINTransformerModel(nn.Module):
         # ==========================================
         # 5. ФИНАЛЬНЫЙ СКОРИНГ (InteractionScoringHead)
         # ==========================================
-        self.scoring_head = InteractionScoringHead(width=width, dropout=dropout)
+        self.scoring_head = InteractionScoringHead(width=width, dropout=dropout, extra_dim=2)
 
     def _extract_time_features(self, timestamps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Превращает Unix timestamp в часы и дни недели (UTC)."""
