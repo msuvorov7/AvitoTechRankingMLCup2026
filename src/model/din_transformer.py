@@ -473,7 +473,39 @@ class HardOverlapExtractor(nn.Module):
             item_recency = torch.zeros_like(cat_recency)
 
         # ==========================================
-        # 3. СБОРКА
+        # 3. SOFT-СОВПАДЕНИЯ ПО ЭМБЕДДИНГАМ
+        # ==========================================
+        cand_e = features["candidate_embedding"].float()   # [B, M, D]
+        hist_e = features["history_embedding"].float()     # [B, H, D]
+
+        # Косинусная близость candidate × каждый исторический item.
+        # Нормируем -> dot == cosine. Нулевые векторы (missing) дают 0 — ок.
+        sim = torch.einsum(
+            'bmd,bhd->bmh',
+            F.normalize(cand_e, dim=-1),
+            F.normalize(hist_e, dim=-1),
+        )                                                  # [B, M, H]
+        sim = sim.masked_fill(~valid_pairs, -1.0)          # -1 = минимум диапазона косинуса
+
+        soft_match_max = sim.max(dim=2).values             # [B, M]: самый похожий исторический item
+        soft_match_mean = sim.masked_fill(~valid_pairs, 0.0).sum(dim=2) / hist_len.squeeze(-1)
+
+        # Холодный юзер: все пары невалидны -> max выдаст -1 ("анти-похожесть"), это ложный сигнал.
+        # Нейтрализуем нулем по индикатору наличия истории.
+        has_hist = features["history_mask"].any(dim=1).unsqueeze(1).float()  # [B, 1]
+        soft_match_max = soft_match_max * has_hist
+
+        # User × candidate — фичи из бейлайна организаторов (embedding_cosine / embedding_dot).
+        user_e = features["user_embedding"].float()        # [B, D]
+        user_cos = torch.einsum('bmd,bd->bm', F.normalize(cand_e, dim=-1), F.normalize(user_e, dim=-1))
+
+        # Сырой dot несет инфу о нормах эмбеддингов (организаторы дают оба варианта).
+        # Масштаб может быть широким -> сжимаем sign * log1p(|dot|), симметрично вашему log1p для count.
+        raw_dot = torch.einsum('bmd,bd->bm', cand_e, user_e)
+        user_dot = torch.sign(raw_dot) * torch.log1p(raw_dot.abs())
+
+        # ==========================================
+        # 4. СБОРКА
         # ==========================================
         # log1p: счётчик может достигать |истории| (до 256), сырой он доминирует
         # в per-token LayerNorm'ах (dcn_norm, proj) и выдавливает остальные фичи.
@@ -481,10 +513,12 @@ class HardOverlapExtractor(nn.Module):
         item_count_f = torch.log1p(item_count)  # [B, M]
 
         overlap_features = torch.stack([
-            cat_count_f, cat_rate, cat_recency, 
-            item_count_f, item_rate, item_recency
-        ], dim=-1) # [B, M, 6]
-        
+            cat_count_f, cat_rate, cat_recency,
+            item_count_f, item_rate, item_recency,
+            soft_match_max, soft_match_mean,
+            user_cos, user_dot,
+        ], dim=-1)                             # [B, M, 10]
+
         # Финальная зачистка на всякий случай (хотя valid_pairs уже отсекла паддинг)
         overlap_features = overlap_features.masked_fill(~features["candidate_mask"].unsqueeze(-1), 0.0)
         
@@ -626,8 +660,8 @@ class DINTransformerModel(nn.Module):
         # ==========================================
         # 1. ПОДГОТОВКА ПРИЗНАКОВ (FeatureEmbeddingBlock)
         # ==========================================
-        # Кандидаты: num(5) + match(6) + item_emb(128) + flags(2) + cat(8) = 149
-        self.cand_block = FeatureEmbeddingBlock(input_dim=149, width=width, use_dcn=True)
+        # Кандидаты: cand(5) + item_emb(128) + flags(2) + cat(8) + overlap(10) = 153
+        self.cand_block = FeatureEmbeddingBlock(input_dim=153, width=width, use_dcn=True)
         
         # Юзер: user_emb(128) + flag(1) + hour(4) + weekday(4) = 137
         self.user_block = FeatureEmbeddingBlock(input_dim=137, width=width, use_dcn=True)
