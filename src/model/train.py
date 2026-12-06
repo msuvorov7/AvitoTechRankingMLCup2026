@@ -131,8 +131,8 @@ if __name__ == '__main__':
     # baseline_model = RankingTransformerModel()
     # baseline_model = ListwiseTransformerModel()
     # baseline_model = RopeFormerModel()
-    # baseline_model = DINTransformerModel()
-    baseline_model = DSSMConvModel()
+    baseline_model = DINTransformerModel()
+    # baseline_model = DSSMConvModel()
 
     lightning_model = RankingLightningModule(
         model=baseline_model,
