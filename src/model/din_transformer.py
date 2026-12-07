@@ -490,6 +490,10 @@ class HardOverlapExtractor(nn.Module):
         soft_match_max = sim.max(dim=2).values             # [B, M]: самый похожий исторический item
         soft_match_mean = sim.masked_fill(~valid_pairs, 0.0).sum(dim=2) / hist_len.squeeze(-1)
 
+        # Recency-взвешенный soft-match: "похожесть на свежие события" ценнее старых.
+        # Переиспользуем decay [1, 1, H] из блока базовых масок (decay[0]=1.0 — самый свежий).
+        soft_match_recency = (sim.masked_fill(~valid_pairs, 0.0) * decay).max(dim=2).values  # [B, M]
+
         # Холодный юзер: все пары невалидны -> max выдаст -1 ("анти-похожесть"), это ложный сигнал.
         # Нейтрализуем нулем по индикатору наличия истории.
         has_hist = features["history_mask"].any(dim=1).unsqueeze(1).float()  # [B, 1]
@@ -515,7 +519,7 @@ class HardOverlapExtractor(nn.Module):
         overlap_features = torch.stack([
             cat_count_f, cat_rate, cat_recency,
             item_count_f, item_rate, item_recency,
-            soft_match_max, soft_match_mean,
+            soft_match_max, soft_match_mean, soft_match_recency,
             user_cos, user_dot,
         ], dim=-1)                             # [B, M, 10]
 
@@ -660,8 +664,8 @@ class DINTransformerModel(nn.Module):
         # ==========================================
         # 1. ПОДГОТОВКА ПРИЗНАКОВ (FeatureEmbeddingBlock)
         # ==========================================
-        # Кандидаты: cand(5) + item_emb(128) + flags(2) + cat(8) + overlap(10) = 153
-        self.cand_block = FeatureEmbeddingBlock(input_dim=153, width=width, use_dcn=True)
+        # Кандидаты: cand(5) + item_emb(128) + flags(2) + cat(8) + overlap(11) = 154
+        self.cand_block = FeatureEmbeddingBlock(input_dim=154, width=width, use_dcn=True)
         
         # Юзер: user_emb(128) + flag(1) + hour(4) + weekday(4) = 137
         self.user_block = FeatureEmbeddingBlock(input_dim=137, width=width, use_dcn=True)
