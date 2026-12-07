@@ -366,27 +366,44 @@ class CrossDecoderBlock(nn.Module):
         self, 
         cand_tokens: torch.Tensor, 
         hist_tokens_ext: torch.Tensor, 
-        hist_pad_mask_ext: torch.Tensor
+        hist_pad_mask_ext: torch.Tensor,
+        attn_bias: torch.Tensor | None = None,   # [B, M, 1+H] float или None
     ) -> torch.Tensor:
         """
         cand_tokens: [B, M, width]
         hist_tokens_ext: [B, 1+H, width] (включая токен [EMPTY_HIST])
         hist_pad_mask_ext: [B, 1+H] (True = паддинг)
         """
+
+        B, M, _ = cand_tokens.shape
+        S = hist_tokens_ext.shape[1]
         
         # 1. Pre-Norm для Attention
         cand_norm1 = self.norm1(cand_tokens)
-        
-        # 2. Cross-Attention
-        # Благодаря токену [EMPTY_HIST], hist_pad_mask_ext никогда не состоит целиком из True.
-        # Поэтому attn_out гарантированно не содержит NaN.
-        attn_out, _ = self.cross_attn(
-            query=cand_norm1, 
-            key=hist_tokens_ext, 
-            value=hist_tokens_ext, 
-            key_padding_mask=hist_pad_mask_ext, 
-            need_weights=False
-        )
+
+        if attn_bias is None:
+            # 2. Cross-Attention
+            # Благодаря токену [EMPTY_HIST], hist_pad_mask_ext никогда не состоит целиком из True.
+            # Поэтому attn_out гарантированно не содержит NaN.
+            attn_out, _ = self.cross_attn(
+                query=cand_norm1, 
+                key=hist_tokens_ext, 
+                value=hist_tokens_ext, 
+                key_padding_mask=hist_pad_mask_ext, 
+                need_weights=False
+            )
+        else:
+            # Аддитивная маска: bias кандидата + паддинг (-inf) -> expand по головам
+            key_add = hist_pad_mask_ext.float().masked_fill(hist_pad_mask_ext, float("-inf"))  # [B, 1, S]
+            attn_mask = (attn_bias + key_add).unsqueeze(1)                                     # [B, 1, M, S]
+            attn_mask = attn_mask.expand(B, self.num_heads, M, S).reshape(B * self.num_heads, M, S)
+            attn_out, _ = self.cross_attn(
+                query=cand_norm1,
+                key=hist_tokens_ext,
+                value=hist_tokens_ext,
+                attn_mask=attn_mask,
+                need_weights=False,
+            )
         
         # 3. Residual 1
         cand_enriched = cand_tokens + self.dropout1(attn_out)
@@ -637,9 +654,11 @@ class DINTransformerModel(nn.Module):
         num_heads: int = 8,
         dropout: float = 0.1,
         hist_dropout: float = 0.1,
+        use_interest_bias: bool = False,
     ):
         super().__init__()
         self.width = width
+        self.use_interest_bias = use_interest_bias
         
         # ==========================================
         # 0. СЛОВАРИ ЭМБЕДДИНГОВ
@@ -660,6 +679,10 @@ class DINTransformerModel(nn.Module):
         # Zero-init гейт: фичи стартуют нулями -> старт модели == текущий бейзлайн.
         # Модель сама решит, насколько доверять мультитематическому сигналу.
         self.interest_gate = nn.Parameter(torch.zeros(1))
+        
+        if self.use_interest_bias:
+            # Zero-init: на старте bias = 0 * log(...) = 0 -> модель идентична текущей
+            self.interest_bias_scale = nn.Parameter(torch.zeros(1))
         
         # ==========================================
         # 1. ПОДГОТОВКА ПРИЗНАКОВ (FeatureEmbeddingBlock)
@@ -790,9 +813,36 @@ class DINTransformerModel(nn.Module):
         # ==========================================
         # hist_tokens_ext: [B, 1+H, W], hist_pad_mask_ext: [B, 1+H]
         hist_tokens_ext, hist_pad_mask_ext = self.hist_encoder(hist_tokens, features["history_mask"])
+
+        # ===== MULTI-INTEREST (Level 1) =====
+        interests, assignment = self.interest_extractor(hist_tokens_ext, hist_pad_mask_ext)  # [B, K, W]
+
+        # ===== Interest-guided attention bias =====
+        attn_bias = None
+        if self.use_interest_bias:
+            # Выбор интереса по ДО-энкодерному представлению кандидата:
+            # кандидат "еще не читал" историю — выбор грани честный
+            sel_sim = torch.einsum(
+                'bmd,bkd->bmk',
+                F.normalize(cand_tokens, dim=-1),
+                F.normalize(interests, dim=-1),
+            ) / (self.width ** 0.5)                              # [B, M, K]
+            best_k = sel_sim.argmax(dim=2)                       # [B, M] — жесткий выбор интереса
+
+            assign_h = assignment.permute(0, 2, 1)               # [B, 1+H, K]
+            sel = assign_h.gather(
+                2, best_k.unsqueeze(1).expand(-1, assign_h.shape[1], -1)
+            )                                                    # [B, 1+H, M]
+            # eps критичен: assignment может быть ~0, log(0) без eps = -inf,
+            # а -inf * zero-init scale = NaN
+            attn_bias = self.interest_bias_scale * torch.log(
+                sel.permute(0, 2, 1) + 1e-6
+            )                                                    # [B, M, 1+H]
         
         # Обогащаем кандидатов контекстом истории
-        cand_tokens = self.cross_decoder(cand_tokens, hist_tokens_ext, hist_pad_mask_ext) # [B, M, W]
+        cand_tokens = self.cross_decoder(
+            cand_tokens, hist_tokens_ext, hist_pad_mask_ext, attn_bias,
+        ) # [B, M, W]
 
         # ==========================================
         # 4. SELF-ATTENTION (Контекст ленты)
@@ -812,9 +862,6 @@ class DINTransformerModel(nn.Module):
         out_user = context[:, 0:1, :] # [B, 1, W]
         out_cand = context[:, 1:, :]  # [B, M, W]
 
-        # ===== MULTI-INTEREST (Level 1) =====
-        interests, _ = self.interest_extractor(hist_tokens_ext, hist_pad_mask_ext)  # [B, K, W]
-
         cand_n = F.normalize(out_cand, dim=-1)
         int_n = F.normalize(interests, dim=-1)
         sim = torch.einsum('bmk,bnk->bmn', cand_n, int_n) / (self.width ** 0.5)  # [B, M, K]
@@ -829,9 +876,16 @@ class DINTransformerModel(nn.Module):
         if return_aux:
             # Diversity loss прямо из векторов интересов (assignment не нужен)
             pairwise = torch.einsum('bkw,bnw->bkn', int_n, int_n)   # [B, K, K]
+            
             K = pairwise.shape[1]
             off_diag = pairwise - torch.eye(K, device=pairwise.device) * 2.0
             diversity_loss = off_diag.abs().sum(dim=(1, 2)) / (K * (K - 1))
-            return scores, {"diversity_loss": diversity_loss.mean()}
+
+            aux = {
+                "sharpness_loss": -(assignment * torch.log(assignment + 1e-8)).sum(dim=1).mean(),
+                "diversity_loss": diversity_loss.mean(),
+            }
+            
+            return scores, aux
         
         return scores
