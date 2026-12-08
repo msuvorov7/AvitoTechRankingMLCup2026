@@ -11,6 +11,7 @@ Rank-усреднение N сабмитов.
 import argparse
 
 import pandas as pd
+import numpy as np
 
 
 def load_submission(path: str) -> pd.DataFrame:
@@ -33,6 +34,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--inputs", nargs="+", required=True, help="2+ файлов сабмитов в одинаковом формате")
     parser.add_argument("-o", "--output", default="submit_ensemble.parquet")
+    parser.add_argument("--method", choices=["rank", "rrf"], default="rank",
+                        help="rank = средний ранг (текущее поведение), rrf = 1/(k+rank)")
+    parser.add_argument("--rrf-k", type=float, default=60.0,
+                        help="k для RRF; меньше k -> сильнее акцент на топ")
+    parser.add_argument("--weights", nargs="*", type=float, default=None,
+                        help="вес каждого члена, в том же порядке, что --inputs")
     args = parser.parse_args()
 
     if len(args.inputs) < 2:
@@ -66,7 +73,22 @@ def main():
         col = f"rank_{i}"
         merged[col] = rank_per_feed(merged[f"score_{i}"], feed_ids)
         rank_cols.append(col)
-    merged["score"] = -merged[rank_cols].mean(axis=1)   # больше = лучше
+    # merged["score"] = -merged[rank_cols].mean(axis=1)   # больше = лучше
+
+    R = merged[rank_cols]  # [n_rows, n_members] ранги внутри лент
+
+    if args.method == "rrf":
+        fused = (1.0 / (args.rrf_k + R)).mean(axis=1)
+        merged["score"] = fused            # fused уже higher = better, БЕЗ минуса
+    elif args.weights is not None:
+        if len(args.weights) != len(rank_cols):
+            parser.error(f"--weights: нужно {len(rank_cols)} значений")
+        w = np.array(args.weights)
+        fused = (R * w).sum(axis=1) / w.sum()
+        merged["score"] = -fused           # mean_rank: меньше = лучше -> минус нужен
+    else:
+        fused = R.mean(axis=1)
+        merged["score"] = -fused
 
     per_feed = merged.groupby("feed_id").size()
     print(f"Моделей: {len(names)}, лент: {merged['feed_id'].nunique()}, "
