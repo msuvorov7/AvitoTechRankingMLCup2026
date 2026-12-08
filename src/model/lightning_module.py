@@ -76,7 +76,7 @@ class RankingLightningModule(pl_lightning.LightningModule):
 
         loss = self.loss_fn(scores, target, candidate_mask)
         loss = loss + 0.01 * aux["diversity_loss"]
-        # loss = loss + 0.01 * aux["sharpness_loss"]
+        loss = loss + 0.01 * aux["sharpness_loss"]
 
         if hasattr(self.loss_fn, "last_bce"):
             self.log("loss_bce", self.loss_fn.last_bce, on_step=True, on_epoch=True)
