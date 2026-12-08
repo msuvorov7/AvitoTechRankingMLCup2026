@@ -341,6 +341,7 @@ class CrossDecoderBlock(nn.Module):
     """
     def __init__(self, width: int, num_heads: int, dropout: float = 0.1):
         super().__init__()
+        self.num_heads = num_heads
         
         # Блок Cross-Attention
         self.norm1 = nn.LayerNorm(width)
@@ -394,7 +395,11 @@ class CrossDecoderBlock(nn.Module):
             )
         else:
             # Аддитивная маска: bias кандидата + паддинг (-inf) -> expand по головам
-            key_add = hist_pad_mask_ext.float().masked_fill(hist_pad_mask_ext, float("-inf"))  # [B, 1, S]
+            key_add = (
+                hist_pad_mask_ext.float()
+                .masked_fill(hist_pad_mask_ext, float("-inf"))
+                .unsqueeze(1)
+            )  # [B, 1, S]
             attn_mask = (attn_bias + key_add).unsqueeze(1)                                     # [B, 1, M, S]
             attn_mask = attn_mask.expand(B, self.num_heads, M, S).reshape(B * self.num_heads, M, S)
             attn_out, _ = self.cross_attn(
