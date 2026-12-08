@@ -654,7 +654,7 @@ class DINTransformerModel(nn.Module):
         num_heads: int = 8,
         dropout: float = 0.1,
         hist_dropout: float = 0.1,
-        use_interest_bias: bool = False,
+        use_interest_bias: bool = True,
     ):
         super().__init__()
         self.width = width
