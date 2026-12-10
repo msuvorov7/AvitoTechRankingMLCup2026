@@ -11,7 +11,13 @@ import pytorch_lightning as plt
 from src.features.data_module import RankingDataModule
 from src.model.lightning_module import RankingLightningModule
 from src.model.baseline import RankingBaselineConfig, RankingBaselineModel
-from src.model.transformer import RankingTransformerModel, ListwiseTransformerModel
+from src.model.ranking_transformer import RankingTransformerModel
+from src.model.listwise_transformer import ListwiseTransformerModel
+from src.model.din_transformer import DINTransformerModel
+from src.model.ropeformer import RopeFormerModel
+from src.model.dssm_conv import DSSMConvModel
+
+from src.model.loss import FeedAveragedBCELoss, FlattenedBCELoss, ListNetLoss, LambdaLoss, HybridLoss, UltimateRankingLoss
 
 
 logging.basicConfig(
@@ -85,7 +91,7 @@ if __name__ == '__main__':
             lr_callback,
             checkpoint_callback,
         ],
-        gradient_clip_val=3,
+        gradient_clip_val=1,
         val_check_interval=2000,
         log_every_n_steps=10,
         enable_progress_bar=True,
@@ -114,15 +120,27 @@ if __name__ == '__main__':
         dropout=0.1,
     )
 
+    # criterion = FeedAveragedBCELoss(pos_weight=pos_weight)
+    # criterion = FlattenedBCELoss()
+    # criterion = ListNetLoss(temperature=2)
+    # criterion = LambdaLoss(temperature=2)
+    criterion = HybridLoss(listwise='lambda')
+    # criterion = UltimateRankingLoss()
+
     # baseline_model = RankingBaselineModel(model_config)
     # baseline_model = RankingTransformerModel()
-    baseline_model = ListwiseTransformerModel()
+    # baseline_model = ListwiseTransformerModel()
+    # baseline_model = RopeFormerModel()
+    baseline_model = DINTransformerModel()
+    # baseline_model = DSSMConvModel()
 
     lightning_model = RankingLightningModule(
         model=baseline_model,
-        learning_rate=5e-3,
+        criterion=criterion,
+        learning_rate=5e-4,
         weight_decay=1e-3,
-        pos_weight=10,
+        total_steps=int(3_152_000 / args.batch_size / args.acc_batch) * args.epochs,
+        anneal_start_frac=100,
     )
 
     trainer.fit(
