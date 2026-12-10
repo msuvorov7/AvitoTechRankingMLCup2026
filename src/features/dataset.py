@@ -420,6 +420,10 @@ class RankingFeedDataset(IterableDataset):
                 row["item_id"],
                 dtype=torch.long,
             ),
+            "history_item_id": torch.tensor(
+                row["history__item_id"],
+                dtype=torch.long,
+            ),
             "candidate_length": candidate_len,
             "history_length": history_len,
         }
@@ -427,11 +431,6 @@ class RankingFeedDataset(IterableDataset):
         if self.include_diagnostics:
             metadata["candidate_embedding_idx"] = torch.tensor(
                 row["item_id__embedding_idx"],
-                dtype=torch.long,
-            )
-
-            metadata["history_item_id"] = torch.tensor(
-                row["history__item_id"],
                 dtype=torch.long,
             )
 
@@ -666,7 +665,7 @@ def collate_feeds(
     # Candidate-level признаки.
     candidate_pad_values = {
         "candidate_numeric": 0.0,
-        "candidate_category": 0,
+        "candidate_category": 54,
         "candidate_embedding": 0.0,
         "candidate_embedding_present": False,
         "candidate_embedding_nonzero": False,
@@ -682,9 +681,9 @@ def collate_feeds(
     # History-level признаки.
     history_pad_values = {
         "history_embedding": 0.0,
-        "history_category": 0,
-        "history_event_type": 0,
-        "history_event_source": 0,
+        "history_category": 54,
+        "history_event_type": 11,
+        "history_event_source": 31,
         "history_embedding_present": False,
         "history_embedding_nonzero": False,
     }
